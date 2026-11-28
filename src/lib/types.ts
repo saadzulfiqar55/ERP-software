@@ -27,7 +27,12 @@ export type TenantMembershipRole = "OWNER" | "ADMIN" | "MANAGER" | "CASHIER";
 
 export type SubscriptionPlanId = "starter" | "growth" | "enterprise";
 
-export type TenantStatus = "TRIALING" | "ACTIVE" | "PAST_DUE" | "SUSPENDED";
+/**
+ * SUSPENDED: billing lapsed; the workspace is read-only.
+ * PAUSED: switched off by the platform; nobody can sign in. Data is kept.
+ * DELETED: removed by the platform; nobody can sign in, hidden from customers, restorable until erased.
+ */
+export type TenantStatus = "TRIALING" | "ACTIVE" | "PAST_DUE" | "SUSPENDED" | "PAUSED" | "DELETED";
 
 export type SaaSFeatureKey =
   | "pos_terminal"

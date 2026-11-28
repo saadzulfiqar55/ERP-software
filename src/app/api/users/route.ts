@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { appendAuditLog, DEFAULT_BRANCH_ID, DEFAULT_TENANT_ID } from "@/core/audit";
+import { countActiveSessionsByUser, revokeUserSessions } from "@/core/auth/sessions";
+import { readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
 import {
   assertActorPermission,
   buildRoleLegacyPermissions,
+  readVerifiedJwtCookie,
   resolveAuthenticatedTenantId,
   ROLE_PERMISSION_MATRIX,
   sanitizeUserForClient,
@@ -34,6 +37,16 @@ function badgeColorForRole(role: UserRole): string {
   if (role === "ADMIN") return "crimson";
   if (role === "MANAGER") return "indigo";
   return "slate";
+}
+
+/** GET /api/users?view=sessions — how many devices each profile is signed in on (owners only). */
+export async function GET() {
+  try {
+    const { tenant } = await requireRequestActor("users:manage");
+    return NextResponse.json({ sessionCounts: await countActiveSessionsByUser(tenant.id) });
+  } catch (err) {
+    return readErrorResponse(err);
+  }
 }
 
 export async function POST(request: Request) {
@@ -98,6 +111,71 @@ export async function POST(request: Request) {
             summary: `Reset PIN and cleared sign-in lockout for "${target.name}".`,
           });
           return { pinResetUserId: targetId, actor };
+        }
+
+        if (action === "RESET_PASSWORD") {
+          const targetId = String(body.userId || "").trim();
+          const target = txDb.users.find(
+            (u) => u.id === targetId && u.tenantId === tenantId
+          );
+          if (!target) {
+            throw new Error("Profile not found in this workspace.");
+          }
+          if (target.id === actor.id) {
+            throw new Error("Change your own password under Settings.");
+          }
+          const newPassword = String(body.password || "");
+          if (newPassword.length < 8) {
+            throw new Error("Password must be at least 8 characters.");
+          }
+          txDb.users = txDb.users.map((u) =>
+            u.id === targetId
+              ? {
+                  ...u,
+                  pin: "",
+                  pinHash: undefined,
+                  authType: "PASSWORD",
+                  passwordHash: hashPassword(newPassword),
+                  passwordUpdatedInDb: true,
+                  failedLoginAttempts: 0,
+                  lockedUntil: undefined,
+                }
+              : u
+          );
+          appendAuditLog(txDb, {
+            tenantId,
+            actorId: actor.id,
+            actorName: actor.name,
+            actorRole: actor.role,
+            module: "AUTH",
+            action: "UPDATE",
+            entityType: "UserProfile",
+            entityId: targetId,
+            summary: `Set a new password for "${target.name}" and signed them out everywhere.`,
+          });
+          return { pinResetUserId: targetId, actor };
+        }
+
+        if (action === "SIGN_OUT_USER") {
+          const targetId = String(body.userId || "").trim();
+          const target = txDb.users.find(
+            (u) => u.id === targetId && u.tenantId === tenantId
+          );
+          if (!target) {
+            throw new Error("Profile not found in this workspace.");
+          }
+          appendAuditLog(txDb, {
+            tenantId,
+            actorId: actor.id,
+            actorName: actor.name,
+            actorRole: actor.role,
+            module: "AUTH",
+            action: "UPDATE",
+            entityType: "UserSession",
+            entityId: targetId,
+            summary: `Signed "${target.name}" out of every device.`,
+          });
+          return { signOutUserId: targetId, actor };
         }
 
         if (action === "UNLOCK") {
@@ -239,7 +317,6 @@ export async function POST(request: Request) {
         const role = String(body.role || "CASHIER").toUpperCase() as UserRole;
         const title = String(body.title || "").trim();
         const rawEmail = String(body.email || "").trim().toLowerCase();
-        const pin = String(body.pin || "").trim();
         const password = String(body.password || "");
 
         if (!name || name.length < 2) {
@@ -263,25 +340,13 @@ export async function POST(request: Request) {
           throw new Error("Provide a valid work email address.");
         }
 
-        if (role === "ADMIN") {
-          if (password.length < 8) {
-            throw new Error(
-              "Admin profiles require a password of at least 8 characters."
-            );
-          }
-        } else if (!/^\d{4}$/.test(pin)) {
-          throw new Error("Staff PIN must be exactly 4 digits.");
+        if (!username) {
+          throw new Error("Choose a username for this person (they'll use it to sign in).");
+        }
+        if (password.length < 8) {
+          throw new Error("Password must be at least 8 characters.");
         }
 
-        if (
-          txDb.users.some(
-            (u) => u.tenantId === tenantId && u.email.toLowerCase() === email
-          )
-        ) {
-          throw new Error(
-            "A profile with this email already exists in your workspace."
-          );
-        }
         if (
           txDb.users.some(
             (u) =>
@@ -295,6 +360,15 @@ export async function POST(request: Request) {
           );
         }
 
+        if (
+          txDb.users.some(
+            (u) => u.tenantId === tenantId && u.email.toLowerCase() === email
+          )
+        ) {
+          throw new Error(
+            "A profile with this email already exists in your workspace."
+          );
+        }
         const created: UserProfile = {
           id: `user-${role.toLowerCase()}-${Date.now()}`,
           tenantId,
@@ -319,10 +393,10 @@ export async function POST(request: Request) {
               : "POS Cashier"),
           email,
           pin: "",
-          pinHash: role === "ADMIN" ? undefined : hashPin(pin),
-          authType: role === "ADMIN" ? "PASSWORD" : "PIN",
+          authType: "PASSWORD",
           isDemoAccount: false,
-          passwordHash: role === "ADMIN" ? hashPassword(password) : undefined,
+          passwordHash: hashPassword(password),
+          passwordUpdatedInDb: true,
           avatarInitials: computeInitials(name),
           badgeColor: badgeColorForRole(role),
           granularPermissions: ROLE_PERMISSION_MATRIX[role],
@@ -352,9 +426,39 @@ export async function POST(request: Request) {
       actorRef: inner.actor,
     }));
 
+    // After the change is committed, end the sessions it invalidates.
+    const changed = result as {
+      pinResetUserId?: string;
+      removedUserId?: string;
+      signOutUserId?: string;
+      passwordChanged?: boolean;
+    };
+    let signedOutSessions = 0;
+    if (changed.pinResetUserId) {
+      signedOutSessions += await revokeUserSessions(sessionTenantId, changed.pinResetUserId, "PIN_RESET");
+    }
+    if (changed.removedUserId) {
+      signedOutSessions += await revokeUserSessions(sessionTenantId, changed.removedUserId, "PROFILE_REMOVED");
+    }
+    if (changed.signOutUserId) {
+      signedOutSessions += await revokeUserSessions(sessionTenantId, changed.signOutUserId, "SIGNED_OUT_BY_OWNER");
+    }
+    if (changed.passwordChanged && actorRef) {
+      // Keep the device that changed the password; sign out every other one.
+      const current = await readVerifiedJwtCookie();
+      signedOutSessions += await revokeUserSessions(
+        sessionTenantId,
+        actorRef.id,
+        "PASSWORD_CHANGED",
+        current?.decoded.sid
+      );
+    }
+
     return NextResponse.json({
       ...result,
+      signedOutSessions,
       users: db.users.map((u) => sanitizeUserForClient(u, actorRef)),
+      sessionCounts: await countActiveSessionsByUser(sessionTenantId),
       immutableAuditLogs: db.immutableAuditLogs,
     });
   } catch (err) {

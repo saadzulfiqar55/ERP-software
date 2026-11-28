@@ -106,6 +106,7 @@ import {
 import { guessStation } from "@/modules/inventory/bulk-import";
 import { GettingStarted } from "@/components/dashboard/GettingStarted";
 import { PurchasingView } from "@/components/purchasing/PurchasingView";
+import { SignedInDevices } from "@/components/shell/SignedInDevices";
 
 const KITCHEN_STATION_LABELS: Record<string, string> = {
   KARAHI_HANDI: "Karahi & Handi",
@@ -200,7 +201,6 @@ export function AlbarkaMaterial3ERP({
 }) {
   // Authentication & Multi-Tenant SaaS Session State (loaded strictly from /api/state & /api/auth)
   const [tenant, setTenant] = useState<TenantOrganization | null>(null);
-  const [platformTenants, setPlatformTenants] = useState<TenantOrganization[]>([]);
   const [users, setUsers] = useState<UserProfile[]>([]);
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
@@ -245,6 +245,10 @@ export function AlbarkaMaterial3ERP({
   const [waitingTasks, setWaitingTasks] = useState<WaitingTaskItem[]>([]);
   const [stockMonitor, setStockMonitor] = useState<StockLevelMonitorItem[]>([]);
   const [importKind, setImportKind] = useState<null | "products" | "stock">(null);
+  const [staffSessionCounts, setStaffSessionCounts] = useState<Record<string, number>>({});
+  const [passwordResetFor, setPasswordResetFor] = useState<null | { id: string; name: string }>(null);
+  const [passwordResetValue, setPasswordResetValue] = useState("");
+  const [passwordResetBusy, setPasswordResetBusy] = useState(false);
   const [newPurchaseOrderSignal, setNewPurchaseOrderSignal] = useState(0);
   const [openPurchaseOrders, setOpenPurchaseOrders] = useState<number | undefined>(undefined);
   const [pendingConfirm, setPendingConfirm] = useState<null | {
@@ -601,19 +605,6 @@ export function AlbarkaMaterial3ERP({
     );
   }
 
-  async function fetchPlatformTenantsIfOwner() {
-    try {
-      const res = await fetch("/api/saas/onboarding");
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data.tenants)) {
-        setPlatformTenants(data.tenants);
-      }
-    } catch {
-      // Ignore
-    }
-  }
-
   async function handleUpdateSubscriptionPlan(
     planId: SubscriptionPlanId,
     targetTenantId?: string,
@@ -637,9 +628,6 @@ export function AlbarkaMaterial3ERP({
       }
       if (data.tenant && (!targetTenantId || targetTenantId === tenant?.id)) {
         setTenant(data.tenant);
-      }
-      if (Array.isArray(data.tenants)) {
-        setPlatformTenants(data.tenants);
       }
       notifySaved(
         `Updated SaaS plan to ${SAAS_PLANS[planId]?.name || planId} (${
@@ -748,9 +736,6 @@ export function AlbarkaMaterial3ERP({
             const tid =
               authData.tenant?.id || authData.user.tenantId || "ten-stacklyra";
             await hydrateTenantLocalCrashStore(tid);
-            if (authData.user.isPlatformAdmin || tid === "ten-stacklyra") {
-              void fetchPlatformTenantsIfOwner();
-            }
           }
         }
       } catch {
@@ -812,6 +797,19 @@ export function AlbarkaMaterial3ERP({
     }
   }
 
+  /** Clears the signed-in view (after signing out here, or being signed out elsewhere). */
+  function resetToSignedOut() {
+    setActiveSession(null);
+    setCurrentUser(null);
+    setLedger([]);
+    setParties([]);
+    setWaitingTasks([]);
+    setImmutableAuditLogs([]);
+    setSummary(null);
+    setActiveNav("dashboard");
+    void fetchScopedState();
+  }
+
   async function handleLogoutSession() {
     const res = await fetch("/api/auth", {
       method: "POST",
@@ -821,17 +819,42 @@ export function AlbarkaMaterial3ERP({
     if (res.ok) {
       const data = await res.json();
       setSessionAuditLogs(data.sessionAuditLogs || []);
-      setActiveSession(null);
-      setCurrentUser(null);
-      setLedger([]);
-      setParties([]);
-      setWaitingTasks([]);
-      setImmutableAuditLogs([]);
-      setSummary(null);
-      setActiveNav("dashboard");
-      void fetchScopedState();
+      resetToSignedOut();
     }
   }
+
+  // If this session is ended elsewhere (signed out from another device, by the owner, or by a
+  // password change), the next API call is refused with 401: confirm with the server and return
+  // to the sign-in screen with an explanation instead of showing errors.
+  useEffect(() => {
+    if (!currentUser || typeof window === "undefined") return;
+    const originalFetch = window.fetch;
+    let checking = false;
+    window.fetch = async (...args: Parameters<typeof fetch>) => {
+      const res = await originalFetch(...args);
+      const url = typeof args[0] === "string" ? args[0] : args[0] instanceof URL ? args[0].href : args[0].url;
+      if (res.status === 401 && /\/api\/(?!auth|platform)/.test(url) && !checking) {
+        checking = true;
+        try {
+          const check = await originalFetch("/api/auth");
+          const data = await check.json().catch(() => ({}));
+          if (check.ok && !data.authenticated) {
+            resetToSignedOut();
+            notifySaved("You were signed out on this device. Sign in again to continue.");
+          }
+        } catch {
+          // Offline: leave the session as is.
+        } finally {
+          checking = false;
+        }
+      }
+      return res;
+    };
+    return () => {
+      window.fetch = originalFetch;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.id]);
 
   async function handleRefreshSession() {
     const res = await fetch("/api/auth", {
@@ -1837,17 +1860,16 @@ export function AlbarkaMaterial3ERP({
 
   async function handleCreateProfile(e: React.FormEvent) {
     e.preventDefault();
-    const isCreatingAdmin = newProfileRole === "ADMIN";
     if (!newProfileName.trim()) {
-      notifySaved("Enter full name.");
+      notifySaved("Enter their full name.");
       return;
     }
-    if (isCreatingAdmin && (!newProfileEmail.trim() || newProfilePassword.length < 8)) {
-      notifySaved("Super Admin profiles require Work Email and a password (min 8 chars).");
+    if (!newProfileUsername.trim()) {
+      notifySaved("Choose a username they'll sign in with.");
       return;
     }
-    if (!isCreatingAdmin && !/^\d{4}$/.test(newProfilePin.trim())) {
-      notifySaved("Staff PIN must be exactly 4 digits.");
+    if (newProfilePassword.length < 8) {
+      notifySaved("Password must be at least 8 characters.");
       return;
     }
     setSavingProfile(true);
@@ -1862,8 +1884,7 @@ export function AlbarkaMaterial3ERP({
           role: newProfileRole,
           title: newProfileTitle.trim(),
           email: newProfileEmail.trim(),
-          pin: isCreatingAdmin ? "" : newProfilePin.trim(),
-          password: isCreatingAdmin ? newProfilePassword : "",
+          password: newProfilePassword,
         }),
       });
       const data = await res.json();
@@ -1879,7 +1900,9 @@ export function AlbarkaMaterial3ERP({
       setNewProfileEmail("");
       setNewProfilePin("");
       setNewProfilePassword("");
-      notifySaved(`Added ${newProfileRole} profile "${data.user.name}".`);
+      notifySaved(
+        `Added ${data.user.name}. They sign in with workspace "${tenant?.slug || ""}", username "${data.user.username}" and the password you set.`
+      );
     } finally {
       setSavingProfile(false);
     }
@@ -1921,6 +1944,66 @@ export function AlbarkaMaterial3ERP({
     }
   }
 
+  async function loadStaffSessionCounts() {
+    try {
+      const res = await fetch("/api/users", { signal: AbortSignal.timeout(20_000) });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.sessionCounts) setStaffSessionCounts(data.sessionCounts);
+    } catch {
+      // Counts are informational only.
+    }
+  }
+
+  async function handleResetStaffPassword(userId: string, userName: string, password: string) {
+    try {
+      const res = await fetch("/api/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "RESET_PASSWORD", userId, password }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notifySaved(data.error || "Could not set the new password.");
+        return false;
+      }
+      if (data.users) setUsers(data.users);
+      if (data.sessionCounts) setStaffSessionCounts(data.sessionCounts);
+      if (data.immutableAuditLogs) setImmutableAuditLogs(data.immutableAuditLogs);
+      notifySaved(`New password set for ${userName}. They've been signed out and must use it next time.`);
+      return true;
+    } catch {
+      notifySaved("No connection. Try again.");
+      return false;
+    }
+  }
+
+  async function handleSignOutUser(userId: string, userName: string) {
+    try {
+      const res = await fetch("/api/users", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "SIGN_OUT_USER", userId }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notifySaved(data.error || "Could not sign this person out.");
+        return;
+      }
+      if (data.sessionCounts) setStaffSessionCounts(data.sessionCounts);
+      if (data.immutableAuditLogs) setImmutableAuditLogs(data.immutableAuditLogs);
+      notifySaved(
+        data.signedOutSessions
+          ? `Signed ${userName} out of ${data.signedOutSessions} device${data.signedOutSessions === 1 ? "" : "s"}.`
+          : `${userName} wasn't signed in anywhere.`
+      );
+    } catch {
+      notifySaved("No connection. Try again.");
+    }
+  }
+
   async function handleDeleteProfile(userId: string, userName: string) {
     const res = await fetch("/api/users", {
       method: "POST",
@@ -1933,8 +2016,9 @@ export function AlbarkaMaterial3ERP({
       return;
     }
     if (data.users) setUsers(data.users);
+    if (data.sessionCounts) setStaffSessionCounts(data.sessionCounts);
     if (data.immutableAuditLogs) setImmutableAuditLogs(data.immutableAuditLogs);
-    notifySaved(`Removed profile "${userName}".`);
+    notifySaved(`Removed profile "${userName}" and signed them out everywhere.`);
   }
 
   async function fetchSummary() {
@@ -2046,9 +2130,6 @@ export function AlbarkaMaterial3ERP({
           const tid = authTenant?.id || user.tenantId || "ten-stacklyra";
           void hydrateTenantLocalCrashStore(tid);
           void fetchScopedState();
-          if (user.isPlatformAdmin || tid === "ten-stacklyra") {
-            void fetchPlatformTenantsIfOwner();
-          }
         }}
       />
     );
@@ -2250,10 +2331,10 @@ export function AlbarkaMaterial3ERP({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-base font-semibold text-md-on-surface">
-              Add Manager or Cashier profile
+              Add staff
             </h2>
             <p className="text-xs text-md-on-surface-variant mt-0.5">
-              Super Admin control: add or remove Manager, Cashier, or Admin workspace profiles.
+              Each person gets their own username and password and sees only what their role allows.
             </p>
           </div>
           <StatusChip label="Super Admin Control" variant="primary" />
@@ -2269,41 +2350,30 @@ export function AlbarkaMaterial3ERP({
               onChange={setNewProfileName}
             />
             <OutlinedTextField
-              label="Hierarchy role"
+              label="Role"
               value={newProfileRole}
               onChange={(v) => setNewProfileRole(v as UserRole)}
               options={[
-                { value: "CASHIER", label: "CASHIER (POS Only)" },
-                { value: "MANAGER", label: "MANAGER (Floor Ops)" },
-                { value: "ADMIN", label: "ADMIN (Super Admin)" },
+                { value: "CASHIER", label: "Cashier (POS only)" },
+                { value: "MANAGER", label: "Manager (POS, menu, stock, purchasing)" },
+                { value: "ADMIN", label: "Admin (full access, like the owner)" },
               ]}
             />
-            {newProfileRole === "ADMIN" ? (
-              <OutlinedTextField
-                label="Admin password (min 8)"
-                type="password"
-                required
-                placeholder="Strong password"
-                value={newProfilePassword}
-                onChange={setNewProfilePassword}
-              />
-            ) : (
-              <OutlinedTextField
-                label="4-digit PIN"
-                mono
-                required
-                placeholder="4444"
-                value={newProfilePin}
-                onChange={setNewProfilePin}
-              />
-            )}
             <OutlinedTextField
-              label={newProfileRole === "ADMIN" ? "Username" : "Username (optional)"}
+              label="Username (for signing in)"
               mono
-              required={newProfileRole === "ADMIN"}
-              placeholder="Auto-filled from name if blank"
+              required
+              placeholder="e.g. bilal"
               value={newProfileUsername}
-              onChange={setNewProfileUsername}
+              onChange={(v) => setNewProfileUsername(v.toLowerCase().replace(/[^a-z0-9._-]/g, ""))}
+            />
+            <OutlinedTextField
+              label="Password (min 8)"
+              type="password"
+              required
+              placeholder="Give this to them privately"
+              value={newProfilePassword}
+              onChange={setNewProfilePassword}
             />
             <OutlinedTextField
               label="Job title (optional)"
@@ -2312,10 +2382,9 @@ export function AlbarkaMaterial3ERP({
               onChange={setNewProfileTitle}
             />
             <OutlinedTextField
-              label={newProfileRole === "ADMIN" ? "Work email" : "Work email (optional)"}
+              label="Email (optional)"
               type="email"
-              required={newProfileRole === "ADMIN"}
-              placeholder="name@stacklyra.com"
+              placeholder="name@business.com"
               value={newProfileEmail}
               onChange={setNewProfileEmail}
             />
@@ -2326,7 +2395,7 @@ export function AlbarkaMaterial3ERP({
             disabled={savingProfile}
             icon={<Plus className="w-4 h-4" strokeWidth={1.8} />}
           >
-            {savingProfile ? "Saving profile…" : `Add ${newProfileRole.toLowerCase()} profile`}
+            {savingProfile ? "Saving…" : `Add ${newProfileRole === "ADMIN" ? "admin" : newProfileRole.toLowerCase()}`}
           </Button>
         </form>
       </Card>
@@ -2401,7 +2470,7 @@ export function AlbarkaMaterial3ERP({
                     }
                   />
                   <span className="font-mono text-xs text-md-on-surface-variant">
-                    {isPasswordProfile ? "Password" : `PIN: ${u.pin || "****"}`}
+                    {isPasswordProfile ? "Password set" : "PIN only: set a password"}
                   </span>
                 </div>
                 <div>
@@ -2421,21 +2490,66 @@ export function AlbarkaMaterial3ERP({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-md-divider flex items-center justify-between">
+              <div className="pt-2 border-t border-md-divider flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[11px] text-md-on-surface-variant">
-                  {isSelf ? "Current signed-in user" : "Workspace profile"}
+                  {isSelf
+                    ? "You"
+                    : staffSessionCounts[u.id]
+                    ? `Signed in on ${staffSessionCounts[u.id]} device${staffSessionCounts[u.id] === 1 ? "" : "s"}`
+                    : "Not signed in"}
                 </span>
-                {!cannotRemove && (
-                  <Button
-                    variant="text"
-                    size="sm"
-                    icon={<Trash2 className="w-3.5 h-3.5 text-md-error" strokeWidth={1.8} />}
-                    onClick={() => handleDeleteProfile(u.id, u.name)}
-                    className="text-md-error!"
-                  >
-                    Remove
-                  </Button>
-                )}
+                <div className="inline-flex items-center gap-1 flex-wrap justify-end">
+                  {!isSelf && (
+                    <Button
+                      variant="text"
+                      size="sm"
+                      icon={<KeyRound className="w-3.5 h-3.5" strokeWidth={1.8} />}
+                      onClick={() => {
+                        setPasswordResetValue("");
+                        setPasswordResetFor({ id: u.id, name: u.name });
+                      }}
+                    >
+                      Reset password
+                    </Button>
+                  )}
+                  {!isSelf && Boolean(staffSessionCounts[u.id]) && (
+                    <Button
+                      variant="text"
+                      size="sm"
+                      icon={<LogOut className="w-3.5 h-3.5" strokeWidth={1.8} />}
+                      onClick={() =>
+                        setPendingConfirm({
+                          title: `Sign ${u.name} out?`,
+                          message:
+                            "They'll be signed out on every device within a few seconds and must sign in again with their PIN or password.",
+                          confirmLabel: "Sign out",
+                          onConfirm: () => void handleSignOutUser(u.id, u.name),
+                        })
+                      }
+                    >
+                      Sign out
+                    </Button>
+                  )}
+                  {!cannotRemove && (
+                    <Button
+                      variant="text"
+                      size="sm"
+                      icon={<Trash2 className="w-3.5 h-3.5 text-md-error" strokeWidth={1.8} />}
+                      onClick={() =>
+                        setPendingConfirm({
+                          title: `Remove ${u.name}?`,
+                          message:
+                            "Their profile is deleted and they're signed out everywhere. Their past sales and audit history are kept.",
+                          confirmLabel: "Remove profile",
+                          onConfirm: () => void handleDeleteProfile(u.id, u.name),
+                        })
+                      }
+                      className="text-md-error!"
+                    >
+                      Remove
+                    </Button>
+                  )}
+                </div>
               </div>
             </Card>
           );
@@ -3958,7 +4072,12 @@ export function AlbarkaMaterial3ERP({
           {/* PEOPLE, STAFF PROFILES & FLOOR OPS (TABLES & SERVERS)           */}
           {/* =============================================================== */}
           {activeNav === "hr" && (
-            <div className="space-y-6">
+            <div className="space-y-6" ref={(el) => {
+              if (el && canManageUsers && !el.dataset.sessionsLoaded) {
+                el.dataset.sessionsLoaded = "1";
+                void loadStaffSessionCounts();
+              }
+            }}>
               <PageHeader
                 title="People, staff & floor team"
                 subtitle="Add or remove Manager/Cashier PIN profiles, dining tables, and floor servers"
@@ -4729,115 +4848,6 @@ export function AlbarkaMaterial3ERP({
                     )}
                   </Card>
 
-                  {(currentUser.isPlatformAdmin ||
-                    tenant?.id === "ten-stacklyra") &&
-                    platformTenants.length > 0 && (
-                      <Card className="p-0! overflow-hidden">
-                        <div className="p-4 border-b border-md-divider flex items-center justify-between">
-                          <div>
-                            <h3 className="text-base font-semibold text-md-on-surface">
-                              StackLyra Platform Super-Admin Control Plane (
-                              {platformTenants.length} organizations)
-                            </h3>
-                            <p className="text-xs text-md-on-surface-variant">
-                              Manage all SaaS tenants, upgrade plans, or toggle
-                              read-only suspension across erp.stacklyra.com
-                            </p>
-                          </div>
-                          <StatusChip
-                            label="Platform Owner (Saad)"
-                            variant="primary"
-                          />
-                        </div>
-                        <div className="overflow-x-auto">
-                          <table className="md-table w-full text-left text-sm">
-                            <thead>
-                              <tr className="border-b border-md-divider bg-md-surface-container-low/60 text-xs font-medium text-md-on-surface-variant">
-                                <th className="py-3 px-4">Organization</th>
-                                <th className="py-3 px-3">Slug / Prefix</th>
-                                <th className="py-3 px-3">Owner</th>
-                                <th className="py-3 px-3">Plan</th>
-                                <th className="py-3 px-3">Status</th>
-                                <th className="py-3 px-4 text-right">
-                                  Platform Actions
-                                </th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-md-divider">
-                              {platformTenants.map((pt) => (
-                                <tr key={pt.id}>
-                                  <td className="py-3 px-4 font-medium text-md-on-surface">
-                                    {pt.name}
-                                  </td>
-                                  <td className="py-3 px-3 font-mono text-xs text-md-primary">
-                                    {pt.slug} ({pt.invoicePrefix})
-                                  </td>
-                                  <td className="py-3 px-3 text-xs text-md-on-surface-variant">
-                                    {pt.ownerEmail}
-                                  </td>
-                                  <td className="py-3 px-3">
-                                    <StatusChip
-                                      label={pt.planId.toUpperCase()}
-                                      variant="primary"
-                                    />
-                                  </td>
-                                  <td className="py-3 px-3">
-                                    <StatusChip
-                                      label={pt.status}
-                                      variant={
-                                        pt.status === "SUSPENDED"
-                                          ? "error"
-                                          : "success"
-                                      }
-                                    />
-                                  </td>
-                                  <td className="py-3 px-4 text-right">
-                                    <div className="inline-flex items-center gap-1.5">
-                                      <Button
-                                        variant="tonal"
-                                        size="sm"
-                                        onClick={() =>
-                                          void handleUpdateSubscriptionPlan(
-                                            pt.planId === "starter"
-                                              ? "growth"
-                                              : pt.planId === "growth"
-                                              ? "enterprise"
-                                              : "starter",
-                                            pt.id,
-                                            "ACTIVE"
-                                          )
-                                        }
-                                      >
-                                        Cycle Plan
-                                      </Button>
-                                      {pt.id !== "ten-stacklyra" && (
-                                        <Button
-                                          variant="outlined"
-                                          size="sm"
-                                          onClick={() =>
-                                            void handleUpdateSubscriptionPlan(
-                                              pt.planId,
-                                              pt.id,
-                                              pt.status === "SUSPENDED"
-                                                ? "ACTIVE"
-                                                : "SUSPENDED"
-                                            )
-                                          }
-                                        >
-                                          {pt.status === "SUSPENDED"
-                                            ? "Activate"
-                                            : "Suspend"}
-                                        </Button>
-                                      )}
-                                    </div>
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      </Card>
-                    )}
                 </div>
               )}
 
@@ -4937,11 +4947,15 @@ export function AlbarkaMaterial3ERP({
               )}
 
               {settingsSubTab === "SESSION_JWT_MANAGER" && (
+                <SignedInDevices onSignOutHere={handleLogoutSession} onNotify={notifySaved} />
+              )}
+
+              {settingsSubTab === "SESSION_JWT_MANAGER" && (
                 <Card className="space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h2 className="text-base font-semibold text-md-on-surface">
-                        Active HS256 JWT session
+                        This session
                       </h2>
                       <p className="text-xs text-md-on-surface-variant">
                         Session ID: {activeSession?.sessionId} · Holder:{" "}
@@ -4953,7 +4967,7 @@ export function AlbarkaMaterial3ERP({
                         Extend JWT (+12h)
                       </Button>
                       <Button variant="filled" onClick={handleLogoutSession}>
-                        Revoke & sign out
+                        Sign out
                       </Button>
                     </div>
                   </div>
@@ -5106,6 +5120,42 @@ export function AlbarkaMaterial3ERP({
           {activeNav === "about" && <AboutView />}
           </div>
         </main>
+
+        <Dialog
+          open={passwordResetFor !== null}
+          onClose={() => setPasswordResetFor(null)}
+          dismissible={!passwordResetBusy}
+          size="sm"
+          icon={<KeyRound className="w-5 h-5" />}
+          title={passwordResetFor ? `New password for ${passwordResetFor.name}` : ""}
+          description="They'll be signed out everywhere and must use this password next time. Give it to them privately."
+          footer={
+            <>
+              <Button variant="text" onClick={() => setPasswordResetFor(null)} disabled={passwordResetBusy}>
+                Cancel
+              </Button>
+              <Button
+                disabled={passwordResetBusy || passwordResetValue.length < 8}
+                onClick={async () => {
+                  if (!passwordResetFor) return;
+                  setPasswordResetBusy(true);
+                  const done = await handleResetStaffPassword(passwordResetFor.id, passwordResetFor.name, passwordResetValue);
+                  setPasswordResetBusy(false);
+                  if (done) setPasswordResetFor(null);
+                }}
+              >
+                {passwordResetBusy ? "Saving…" : "Set password"}
+              </Button>
+            </>
+          }
+        >
+          <OutlinedTextField
+            label="New password (min 8)"
+            type="password"
+            value={passwordResetValue}
+            onChange={setPasswordResetValue}
+          />
+        </Dialog>
 
         <Dialog
           open={pendingConfirm !== null}

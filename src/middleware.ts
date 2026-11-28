@@ -24,6 +24,16 @@ export function middleware(request: NextRequest) {
     response.headers.set("Cache-Control", "no-store, max-age=0");
   }
 
+  // Platform console: never cached, indexed, framed, or leaked via the Referer header.
+  const path = request.nextUrl.pathname;
+  if (path === "/platform-admin" || path.startsWith("/platform-admin/") || path.startsWith("/api/platform/")) {
+    response.headers.set("Cache-Control", "no-store, max-age=0");
+    response.headers.set("X-Robots-Tag", "noindex, nofollow");
+    response.headers.set("Referrer-Policy", "no-referrer");
+    response.headers.set("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+    response.headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  }
+
   return response;
 }
 

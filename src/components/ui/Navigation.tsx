@@ -30,9 +30,9 @@ export function NavItem({
         className="w-full py-2 flex flex-col items-center gap-1 group"
       >
         <div
-          className={`w-14 h-8 rounded-full flex items-center justify-center ${
+          className={`w-14 h-9 rounded-full flex items-center justify-center ${
             active
-              ? "bg-md-primary-container text-md-on-primary-container shadow-[0_2px_8px_rgba(255,91,31,0.18)] scale-[1.03]"
+              ? "bg-md-nav-active-bg text-md-nav-active-icon shadow-(--md-nav-active-shadow) scale-[1.04]"
               : "text-md-on-surface-variant group-hover:bg-md-surface-container-high group-hover:text-md-on-surface"
           }`}
         >
@@ -58,14 +58,14 @@ export function NavItem({
       aria-current={active ? "page" : undefined}
       className={`w-full h-12 px-4 rounded-full active:rounded-[16px] flex items-center justify-between active:scale-[0.985] ${
         active
-          ? "bg-md-primary-container text-md-on-primary-container font-bold shadow-[0_2px_10px_rgba(255,91,31,0.14)]"
+          ? "bg-md-nav-active-bg text-md-nav-active-text font-bold shadow-(--md-nav-active-shadow)"
           : "text-md-on-surface-variant hover:bg-md-surface-container-high/85 hover:text-md-on-surface font-medium"
       }`}
     >
       <div className="flex items-center gap-3.5 min-w-0">
         <span
           className={`shrink-0 ${
-            active ? "text-md-primary" : ""
+            active ? "text-md-nav-active-icon" : ""
           }`}
         >
           {icon}

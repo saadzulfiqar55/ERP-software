@@ -6,7 +6,8 @@ declare global {
   var __stacklyraEphemeralJwtSecret: string | undefined;
 }
 
-const KNOWN_PUBLIC_SECRETS = new Set([
+/** Secrets that have appeared in source control. Never accepted as signing keys. */
+export const KNOWN_PUBLIC_SECRETS = new Set([
   "stacklyra_erp_super_secret_hmac_sha256_key_2026",
 ]);
 

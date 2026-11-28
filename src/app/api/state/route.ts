@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { readPlatformSession } from "@/core/platform";
 import { appendAuditLog, DEFAULT_BRANCH_ID, DEFAULT_TENANT_ID } from "@/core/audit";
 import {
   assertActorPermission,
@@ -47,7 +48,6 @@ export async function GET(request: Request) {
 
 async function handleGet(request: Request) {
   const url = new URL(request.url);
-  const requestedWorkspaceSlug = url.searchParams.get("workspace")?.trim();
 
   // Strictly prefer the session-derived tenantId when authenticated
   const sessionTenantId = await resolveAuthenticatedTenantId();
@@ -58,29 +58,9 @@ async function handleGet(request: Request) {
     return NextResponse.json(buildScopedStateResponse(db, actor));
   }
 
-  // If unauthenticated and a specific workspace slug is requested for Staff PIN lookup
-  if (requestedWorkspaceSlug) {
-    const foundTenant = await findTenantStrict(requestedWorkspaceSlug);
-    if (!foundTenant) {
-      return NextResponse.json(
-        { error: `Workspace "${requestedWorkspaceSlug}" not found.` },
-        { status: 404 }
-      );
-    }
-    const db = await readTenantAuthView(foundTenant.id);
-    return NextResponse.json(
-      buildScopedStateResponse(db, null, {
-        allowUnauthenticatedStaffList: true,
-      })
-    );
-  }
-
-  const db = await readTenantAuthView(DEFAULT_TENANT_ID);
-  return NextResponse.json(
-    buildScopedStateResponse(db, null, {
-      allowUnauthenticatedStaffList: false,
-    })
-  );
+  // Signed out: nothing about any workspace is public (no staff list, no names, no plans).
+  void url;
+  return NextResponse.json({ authenticated: false });
 }
 
 export async function PUT(request: Request) {
@@ -137,7 +117,7 @@ export async function PUT(request: Request) {
           // The database connection is platform infrastructure: it comes only from the
           // DATABASE_URL environment variable. Only the platform owner may re-check its status,
           // and no client can supply a URI (that allowed server-side requests to arbitrary hosts).
-          if (!actor.isPlatformAdmin) {
+          if (!(await readPlatformSession())) {
             throw new Error(
               "RBAC Access Denied: database connection settings are managed by the StackLyra platform."
             );

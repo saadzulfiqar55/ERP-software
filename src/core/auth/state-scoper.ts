@@ -59,7 +59,24 @@ export function buildScopedStateResponse(
       users: options?.allowUnauthenticatedStaffList
         ? db.users
             .filter((u) => u.role !== "ADMIN" && u.tenantId === db.tenant.id)
-            .map((u) => sanitizeUserForClient(u, null))
+            // Public (signed-out) PIN picker: only what the picker shows. No email, username,
+            // permissions or lockout details for anyone who merely knows the workspace slug.
+            .map((u) => {
+              const safe = sanitizeUserForClient(u, null);
+              return {
+                id: safe.id,
+                tenantId: safe.tenantId,
+                name: safe.name,
+                role: safe.role,
+                title: safe.title,
+                avatarInitials: safe.avatarInitials,
+                badgeColor: safe.badgeColor,
+                authType: safe.authType,
+                email: "",
+                pin: "",
+                permissions: {},
+              } as UserProfile;
+            })
         : [],
       activeSession: null,
       sessionAuditLogs: [],
@@ -114,7 +131,8 @@ export function buildScopedStateResponse(
       : { ...db.praConfig, apiToken: "" },
     users: visibleUsers.map((u) => sanitizeUserForClient(u, actor)),
     // Even masked, the URI reveals the platform database host, so only the platform owner sees it.
-    mongoConfig: canManageSettings && actor.isPlatformAdmin
+    // Database connection details are platform infrastructure, never shown to tenant sessions.
+    mongoConfig: false
       ? getPublicMongoConfig(db.mongoConfig)
       : {
           enabled: db.mongoConfig.enabled,

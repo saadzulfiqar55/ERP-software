@@ -117,6 +117,13 @@ export class SaaSEntitlementError extends Error {
  * Suspended tenants are placed in a safe read-only lock (data is never deleted).
  */
 export function assertTenantWriteActive(tenant: TenantOrganization): void {
+  if (tenant.status === "PAUSED" || tenant.status === "DELETED") {
+    throw new SaaSEntitlementError(
+      `Workspace "${tenant.name}" is not active. Contact StackLyra support.`,
+      "WORKSPACE_INACTIVE",
+      403
+    );
+  }
   if (tenant.status === "SUSPENDED" || tenant.subscription.status === "SUSPENDED") {
     throw new SaaSEntitlementError(
       `Subscription Suspended: Workspace "${tenant.name}" is currently in read-only mode. Renew your StackLyra ERP plan to resume creating transactions.`,

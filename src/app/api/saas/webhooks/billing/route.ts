@@ -115,7 +115,10 @@ export async function POST(request: Request) {
         ) as SubscriptionPlanId;
 
         let nextStatus: TenantStatus = current.status;
-        if (
+        const platformHold = current.status === "PAUSED" || current.status === "DELETED";
+        if (platformHold) {
+          // Paused / deleted by the platform: billing updates the plan but not the status.
+        } else if (
           eventType === "subscription.activated" ||
           eventType === "checkout.completed" ||
           eventType === "invoice.paid"

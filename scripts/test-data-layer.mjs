@@ -257,9 +257,9 @@ check("deleting a draft works", r.status === 200, `got ${r.status} ${r.json?.err
 
 // ---------------------------------------------------------------------------
 section("Permissions and isolation");
-r = await call("/api/users", { cookie: ws.cookie, body: { action: "CREATE", name: "Test Cashier", role: "CASHIER", pin: "4821" } });
+r = await call("/api/users", { cookie: ws.cookie, body: { action: "CREATE", name: "Test Cashier", role: "CASHIER", username: "testcashier", password: "cashier-pass-4821" } });
 const cashierId = r.json?.user?.id;
-r = await call("/api/auth", { body: { tenantSlug: ws.slug, userId: cashierId, pin: "4821" } });
+r = await call("/api/auth", { body: { tenantSlug: ws.slug, username: "testcashier", password: "cashier-pass-4821" } });
 const cashier = r.cookie;
 check("cashier signs in", r.status === 200, `got ${r.status}`);
 r = await call("/api/ledger", { method: "GET", cookie: cashier });

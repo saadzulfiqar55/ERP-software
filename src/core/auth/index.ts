@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import { DEFAULT_TENANT_ID } from "@/core/audit";
 import { JWTPayload, verifyJwt } from "@/lib/auth-jwt";
 import { STACKLYRA_CONFIG } from "@/lib/config";
+import { isTenantSessionActive } from "./sessions";
 import { DatabaseSchema } from "@/lib/db";
 import { ERPPermission, UserProfile } from "@/lib/types";
 import {
@@ -36,6 +37,9 @@ export async function readVerifiedJwtCookie(): Promise<{
 
   const decoded = verifyJwt(token);
   if (!decoded) return null;
+  // The signature alone is not enough: the login must still be active server-side (not signed
+  // out, not revoked by a password change or an owner).
+  if (!(await isTenantSessionActive(decoded.sid, decoded.tid, decoded.sub))) return null;
   return { token, decoded };
 }
 

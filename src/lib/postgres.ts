@@ -168,6 +168,14 @@ function typeParam(sqlHelper: Queryable, v: unknown): unknown {
   return sqlHelper.typed(v as never, OID.jsonb);
 }
 
+export function runQuery<T extends unknown[] = postgres.Row[]>(
+  q: Queryable,
+  text: string,
+  params: unknown[] = []
+) {
+  return run<T>(q, text, params);
+}
+
 function run<T extends unknown[] = postgres.Row[]>(
   q: Queryable,
   text: string,
@@ -380,6 +388,9 @@ const SCHEMA_DDL = [
   // 5. Append-only enforcement in the database itself (error code SL001).
   `CREATE OR REPLACE FUNCTION stacklyra_audit_append_only() RETURNS trigger AS $fn$
    BEGIN
+     IF TG_OP = 'DELETE' AND current_setting('stacklyra.erase_tenant', true) = OLD.tenant_id THEN
+       RETURN OLD; -- platform "erase workspace": the only path that removes posted rows
+     END IF;
      IF TG_OP = 'UPDATE' AND jsonb_typeof(OLD.payload) = 'string' THEN
        RETURN NEW; -- one-time repair of double-encoded payloads
      END IF;
@@ -394,6 +405,9 @@ const SCHEMA_DDL = [
    DECLARE
      reversal_keys text[] := ARRAY['isReversed', 'reversedByEntryId', 'reversedByVoucherNo', 'reversedAt', 'tenantId'];
    BEGIN
+     IF TG_OP = 'DELETE' AND current_setting('stacklyra.erase_tenant', true) = OLD.tenant_id THEN
+       RETURN OLD; -- platform "erase workspace": the only path that removes posted rows
+     END IF;
      IF TG_OP = 'DELETE' THEN
        RAISE EXCEPTION 'Ledger entries cannot be deleted; post a reversal instead.'
          USING ERRCODE = 'SL001';
@@ -445,6 +459,9 @@ const SCHEMA_DDL = [
   `CREATE INDEX IF NOT EXISTS ix_sl_grn_received ON stacklyra_goods_receipts (tenant_id, received_at DESC, id DESC)`,
   `CREATE OR REPLACE FUNCTION stacklyra_grn_append_only() RETURNS trigger AS $fn$
    BEGIN
+     IF TG_OP = 'DELETE' AND current_setting('stacklyra.erase_tenant', true) = OLD.tenant_id THEN
+       RETURN OLD; -- platform "erase workspace": the only path that removes posted rows
+     END IF;
      RAISE EXCEPTION 'Goods receipts cannot be edited or deleted; record a return instead.'
        USING ERRCODE = 'SL001';
    END
@@ -452,6 +469,78 @@ const SCHEMA_DDL = [
   `CREATE OR REPLACE TRIGGER trg_sl_grn_append_only
      BEFORE UPDATE OR DELETE ON stacklyra_goods_receipts
      FOR EACH ROW EXECUTE FUNCTION stacklyra_grn_append_only()`,
+  // ---- v4: platform administration (separate from tenant users) -------------------------
+  `CREATE TABLE IF NOT EXISTS stacklyra_platform_admins (
+    id TEXT PRIMARY KEY,
+    username TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL,
+    name TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    totp_secret_enc TEXT,
+    totp_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    totp_last_step BIGINT,
+    recovery_codes JSONB NOT NULL DEFAULT '[]'::jsonb,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_login_at TIMESTAMPTZ
+  )`,
+  `CREATE TABLE IF NOT EXISTS stacklyra_platform_sessions (
+    token_hash TEXT PRIMARY KEY,
+    admin_id TEXT NOT NULL REFERENCES stacklyra_platform_admins(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    ip TEXT,
+    user_agent TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS ix_sl_platform_sessions_admin ON stacklyra_platform_sessions (admin_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS stacklyra_platform_audit (
+    id BIGSERIAL PRIMARY KEY,
+    at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    admin_id TEXT,
+    event TEXT NOT NULL,
+    ip TEXT,
+    details TEXT NOT NULL DEFAULT ''
+  )`,
+  `CREATE INDEX IF NOT EXISTS ix_sl_platform_audit_at ON stacklyra_platform_audit (at DESC)`,
+  // ---- v5: revocable workspace sessions -------------------------------------------------
+  // Each workspace login is a row here; the signed cookie only names it. Signing out, a
+  // password change or an owner's "sign out" marks rows revoked and the cookie stops working.
+  `CREATE TABLE IF NOT EXISTS stacklyra_tenant_sessions (
+    sid_hash TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    revoked_at TIMESTAMPTZ,
+    revoked_reason TEXT,
+    ip TEXT,
+    user_agent TEXT,
+    auth_method TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS ix_sl_tenant_sessions_user ON stacklyra_tenant_sessions (tenant_id, user_id, expires_at)`,
+  // Row-level security on every table, with no policies: Supabase's API roles (anon,
+  // authenticated) can never read these tables even if a grant is added later. The app
+  // connects as the table owner, which RLS does not restrict.
+  `DO $rls$
+   DECLARE t record;
+   BEGIN
+     FOR t IN SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = current_schema() AND c.relkind = 'r' AND c.relname LIKE 'stacklyra\\_%'
+     LOOP
+       EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t.relname);
+     END LOOP;
+     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
+       REVOKE ALL ON stacklyra_platform_admins, stacklyra_platform_sessions, stacklyra_platform_audit FROM anon;
+     END IF;
+     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+       REVOKE ALL ON stacklyra_platform_admins, stacklyra_platform_sessions, stacklyra_platform_audit FROM authenticated;
+     END IF;
+   END
+   $rls$`,
   // Back-fill ledger amount columns (allowed by the trigger while the columns are still NULL).
   `UPDATE stacklyra_ledger_entries SET
      debit_minor = COALESCE((payload->>'debitMinor')::numeric, round(COALESCE((payload->>'debit')::numeric, 0) * 100))::bigint,
@@ -464,7 +553,7 @@ const SCHEMA_DDL = [
  * Bump when SCHEMA_DDL changes. A cold start only reads this number (one query); the DDL,
  * one-time repairs and back-fills run once per version, not on every server instance.
  */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 6;
 
 async function readSchemaVersion(q: Queryable): Promise<number> {
   try {

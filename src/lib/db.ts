@@ -231,7 +231,8 @@ function mergeWithTenantDefaults(
         tenantId: stampedTenantId,
         tenantSlug: tenant.slug,
         membershipRole: u.membershipRole || ("OWNER" as const),
-        isPlatformAdmin: isPrimaryFlagshipAdmin ? true : Boolean(u.isPlatformAdmin),
+        // Platform administration uses separate accounts (stacklyra_platform_admins).
+        isPlatformAdmin: false,
         name:
           isPrimaryFlagshipAdmin && u.name === "Haji Tariq Mahmood"
             ? "Saad"
@@ -347,6 +348,11 @@ async function ensureFlagshipTenant(sql: Awaited<ReturnType<typeof getReadySql>>
 
 async function getDb() {
   return getReadySql(ensureFlagshipTenant);
+}
+
+/** Ready connection pool (schema checked, flagship tenant seeded) for modules outside db.ts. */
+export async function getReadyDatabase() {
+  return getDb();
 }
 
 // ---------------------------------------------------------------------------
@@ -572,6 +578,9 @@ export async function provisionNewTenantWorkspaceAsync(params: {
   planId: SubscriptionPlanId;
   ownerUser: UserProfile;
   invoicePrefix?: string;
+  status?: "TRIALING" | "ACTIVE";
+  billingCycle?: "MONTHLY" | "ANNUAL";
+  provider?: "TRIAL" | "MANUAL_IBFT";
 }): Promise<{ tenant: TenantOrganization; db: DatabaseSchema }> {
   const sql = await getDb();
   const takenMessage = `Workspace slug "${params.slug}" is already taken. Choose another workspace URL.`;
@@ -594,9 +603,14 @@ export async function provisionNewTenantWorkspaceAsync(params: {
     invoicePrefix: prefix,
     ownerUserId: params.ownerUser.id,
     ownerEmail: params.ownerUser.email,
-    status: "TRIALING",
+    status: params.status || "TRIALING",
     planId: params.planId,
-    subscription: buildTenantSubscription(params.planId, "TRIALING", "MONTHLY", "TRIAL"),
+    subscription: buildTenantSubscription(
+      params.planId,
+      params.status || "TRIALING",
+      params.billingCycle || "MONTHLY",
+      params.provider || (params.status === "ACTIVE" ? "MANUAL_IBFT" : "TRIAL")
+    ),
     createdAt: now,
     updatedAt: now,
   };

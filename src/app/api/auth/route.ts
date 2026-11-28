@@ -3,6 +3,12 @@ import { mapDataLayerError, withTransaction } from "@/core/db";
 import { cookies } from "next/headers";
 import { DEFAULT_TENANT_ID } from "@/core/audit";
 import { readVerifiedJwtCookie, sanitizeUserForClient } from "@/core/auth";
+import {
+  issueTenantSession,
+  listUserSessions,
+  revokeTenantSession,
+  revokeUserSessions,
+} from "@/core/auth/sessions";
 import { sanitizeNoSqlPayload } from "@/core/validation";
 import { findUserAcrossTenantsAsync, readTenantAuthView } from "@/lib/db";
 import { signJwt } from "@/lib/auth-jwt";
@@ -11,6 +17,7 @@ import {
   STACKLYRA_CONFIG,
 } from "@/lib/config";
 import {
+  hashPassword,
   migrateLegacyPins,
   timingSafeEqualStrings,
   verifyPassword,
@@ -19,6 +26,9 @@ import {
 import { ActiveSession, SessionAuditLog } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+
+// Hash of a random value: checked on unknown accounts so they take as long as real ones.
+const TIMING_DUMMY_HASH = hashPassword(`timing-${Date.now()}-${Math.random()}`);
 
 // Sliding-window brute-force protection for failed login attempts
 const MAX_FAILED_ATTEMPTS = 8;
@@ -59,8 +69,18 @@ function clearFailedAttempts(key: string): void {
   failedLoginStore.delete(key);
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
+    if (new URL(request.url).searchParams.get("view") === "sessions") {
+      const verified = await readVerifiedJwtCookie();
+      if (!verified) {
+        return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+      }
+      const { decoded } = verified;
+      return NextResponse.json({
+        sessions: await listUserSessions(decoded.tid, decoded.sub, decoded.sid),
+      });
+    }
     return await handleGet();
   } catch (err) {
     const dataLayer = mapDataLayerError(err);
@@ -109,7 +129,7 @@ async function handleGet() {
     userName: user.name,
     userRole: user.role,
     membershipRole: user.membershipRole,
-    isPlatformAdmin: user.isPlatformAdmin,
+    isPlatformAdmin: false,
     userTitle: user.title,
     email: user.email,
     authMethod: decoded.authMethod,
@@ -136,9 +156,27 @@ export async function POST(request: Request) {
     const cookieStore = await cookies();
 
     // 1. LOGOUT / CLEAR CALLER COOKIE
+    if (body.action === "LOGOUT_OTHERS") {
+      const verified = await readVerifiedJwtCookie();
+      if (!verified) {
+        return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+      }
+      const { decoded } = verified;
+      const count = await revokeUserSessions(decoded.tid, decoded.sub, "SIGNED_OUT_OTHERS", decoded.sid);
+      return NextResponse.json({
+        revoked: count,
+        sessions: await listUserSessions(decoded.tid, decoded.sub, decoded.sid),
+      });
+    }
+
     if (body.action === "LOGOUT") {
       const verified = await readVerifiedJwtCookie();
       if (verified) {
+        try {
+          await revokeTenantSession(verified.decoded.sid, "SIGNED_OUT");
+        } catch (revokeErr) {
+          console.error("[auth] session revoke failed:", revokeErr);
+        }
         // Signing out must always clear the cookie, even if the audit write fails.
         try {
         const { decoded } = verified;
@@ -195,7 +233,13 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "User not found" }, { status: 404 });
       }
 
-      const sessionId = `SES-${Date.now().toString().slice(-6)}`;
+      const sessionId = await issueTenantSession({
+        tenantId: db.tenant.id,
+        userId: user.id,
+        ttlSeconds: 12 * 60 * 60,
+        authMethod: decoded.authMethod,
+      });
+      await revokeTenantSession(decoded.sid, "REFRESHED");
       const { token: refreshedToken, fullPayload } = signJwt(
         {
           sub: user.id,
@@ -205,7 +249,7 @@ export async function POST(request: Request) {
           name: user.name,
           role: user.role,
           membershipRole: user.membershipRole,
-          isPlatformAdmin: user.isPlatformAdmin,
+          isPlatformAdmin: false,
           email: user.email,
           sid: sessionId,
           authMethod: decoded.authMethod,
@@ -222,7 +266,7 @@ export async function POST(request: Request) {
         userName: user.name,
         userRole: user.role,
         membershipRole: user.membershipRole,
-        isPlatformAdmin: user.isPlatformAdmin,
+        isPlatformAdmin: false,
         userTitle: user.title,
         email: user.email,
         authMethod: decoded.authMethod,
@@ -268,19 +312,25 @@ export async function POST(request: Request) {
       });
     }
 
-    // 3. TENANT-AWARE LOGIN (USERNAME/EMAIL + PASSWORD OR WORKSPACE + STAFF PIN)
+    // 3. SIGN IN: workspace + username (or email) + password, for owners and staff alike.
     const requestedSlug =
       typeof body.tenantSlug === "string"
-        ? body.tenantSlug.trim().toLowerCase()
-        : undefined;
+        ? body.tenantSlug.trim().toLowerCase().replace(/[^a-z0-9-]/g, "")
+        : "";
     const identifier =
       typeof body.username === "string"
         ? body.username.trim().toLowerCase()
         : "";
-    const rateKey = getClientKey(
-      request,
-      `${requestedSlug || "any"}:${identifier || String(body.userId || "")}`
-    );
+    const providedPassword =
+      typeof body.password === "string" ? body.password : "";
+    if (!requestedSlug || !identifier || !providedPassword) {
+      return NextResponse.json(
+        { error: "Enter your workspace ID, username and password." },
+        { status: 400 }
+      );
+    }
+    const GENERIC_ERROR = "Incorrect workspace, username or password.";
+    const rateKey = getClientKey(request, `${requestedSlug}:${identifier}`);
     if (isRateLimited(rateKey)) {
       return NextResponse.json(
         {
@@ -291,22 +341,17 @@ export async function POST(request: Request) {
       );
     }
 
-    const match = await findUserAcrossTenantsAsync({
+    const found = await findUserAcrossTenantsAsync({
       tenantSlug: requestedSlug,
-      userId: typeof body.userId === "string" ? body.userId : undefined,
-      identifier: identifier || undefined,
+      identifier,
     });
+    // A deleted workspace behaves exactly like one that doesn't exist.
+    const match = found && found.tenant.status !== "DELETED" ? found : null;
 
     if (!match) {
       recordFailedAttempt(rateKey);
-      return NextResponse.json(
-        {
-          error: requestedSlug
-            ? `No matching account found in workspace "${requestedSlug}".`
-            : "Invalid username, email, or workspace credentials.",
-        },
-        { status: 401 }
-      );
+      verifyPassword(providedPassword, TIMING_DUMMY_HASH); // same work as a real check
+      return NextResponse.json({ error: GENERIC_ERROR }, { status: 401 });
     }
 
     const { tenant: targetTenant, user: targetUser, db } = match;
@@ -370,48 +415,34 @@ export async function POST(request: Request) {
       );
     };
 
-    const requiresPassword =
-      targetUser.role === "ADMIN" || targetUser.authType === "PASSWORD";
+    const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
+    const envOverrideMatches =
+      Boolean(envAdminPassword) &&
+      targetTenant.id === DEFAULT_TENANT_ID &&
+      targetUser.id === "user-admin-1" &&
+      !targetUser.passwordUpdatedInDb &&
+      timingSafeEqualStrings(providedPassword, envAdminPassword!);
+    const passwordMatches = targetUser.passwordHash
+      ? verifyPassword(providedPassword, targetUser.passwordHash)
+      : // Staff added before passwords existed: their 4-digit PIN works as the password until
+        // the owner gives them one.
+        Boolean(targetUser.pinHash || targetUser.pin) && verifyPin(providedPassword.trim(), targetUser);
 
-    if (requiresPassword) {
-      const providedPassword =
-        typeof body.password === "string" ? body.password : "";
-      if (!providedPassword) {
-        return NextResponse.json(
-          { error: "Username and password are required." },
-          { status: 401 }
-        );
-      }
+    if (!envOverrideMatches && !passwordMatches) {
+      await registerProfileFailure();
+      return NextResponse.json({ error: GENERIC_ERROR }, { status: 401 });
+    }
 
-      const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
-      const envOverrideMatches =
-        Boolean(envAdminPassword) &&
-        targetTenant.id === DEFAULT_TENANT_ID &&
-        targetUser.id === "user-admin-1" &&
-        !targetUser.passwordUpdatedInDb &&
-        timingSafeEqualStrings(providedPassword, envAdminPassword!);
-
-      const hashMatches = verifyPassword(
-        providedPassword,
-        targetUser.passwordHash
+    // Only after the password is right do we say the workspace is switched off.
+    if (targetTenant.status === "PAUSED") {
+      return NextResponse.json(
+        {
+          error:
+            "This workspace is paused. Please contact your StackLyra account manager.",
+          code: "WORKSPACE_PAUSED",
+        },
+        { status: 403 }
       );
-
-      if (!envOverrideMatches && !hashMatches) {
-        await registerProfileFailure();
-        return NextResponse.json(
-          { error: "Invalid Owner / Super Admin username or password." },
-          { status: 401 }
-        );
-      }
-    } else {
-      const providedPin = typeof body.pin === "string" ? body.pin.trim() : "";
-      if (!providedPin || !verifyPin(providedPin, targetUser)) {
-        await registerProfileFailure();
-        return NextResponse.json(
-          { error: `Invalid 4-digit PIN for ${targetUser.name}.` },
-          { status: 401 }
-        );
-      }
     }
 
     clearFailedAttempts(rateKey);
@@ -419,7 +450,12 @@ export async function POST(request: Request) {
     const authMethod: "JWT_PIN" | "OAUTH_SSO" = "JWT_PIN";
     const resolvedTenant = targetTenant;
 
-    const sessionId = `SES-${Date.now().toString().slice(-6)}`;
+    const sessionId = await issueTenantSession({
+      tenantId: resolvedTenant.id,
+      userId: targetUser.id,
+      ttlSeconds: 8 * 60 * 60,
+      authMethod,
+    });
     const { token, fullPayload } = signJwt(
       {
         sub: targetUser.id,
@@ -429,7 +465,7 @@ export async function POST(request: Request) {
         name: targetUser.name,
         role: targetUser.role,
         membershipRole: targetUser.membershipRole,
-        isPlatformAdmin: targetUser.isPlatformAdmin,
+        isPlatformAdmin: false,
         email: targetUser.email,
         sid: sessionId,
         authMethod,
@@ -446,7 +482,7 @@ export async function POST(request: Request) {
       userName: targetUser.name,
       userRole: targetUser.role,
       membershipRole: targetUser.membershipRole,
-      isPlatformAdmin: targetUser.isPlatformAdmin,
+      isPlatformAdmin: false,
       userTitle: targetUser.title,
       email: targetUser.email,
       authMethod,

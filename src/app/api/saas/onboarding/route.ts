@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { mapDataLayerError, withTransaction } from "@/core/db";
+import { mapDataLayerError } from "@/core/db";
 import { cookies } from "next/headers";
 import { DEFAULT_BRANCH_ID, DEFAULT_TENANT_ID } from "@/core/audit";
 import {
@@ -8,12 +8,11 @@ import {
   ROLE_PERMISSION_MATRIX,
   sanitizeUserForClient,
 } from "@/core/auth";
-import {
-  buildTenantSubscription,
-  SAAS_PLANS,
-} from "@/core/saas/entitlements";
+import { SAAS_PLANS } from "@/core/saas/entitlements";
 import { sanitizeNoSqlPayload } from "@/core/validation";
 import { signJwt } from "@/lib/auth-jwt";
+import { issueTenantSession } from "@/core/auth/sessions";
+import { createWorkspace, WorkspaceInputError } from "@/core/saas/provision";
 import {
   buildSessionCookieOptions,
   getCorsHeaders,
@@ -21,19 +20,18 @@ import {
 } from "@/lib/config";
 import {
   findTenantStrict,
-  listTenantsRegistry,
   provisionNewTenantWorkspaceAsync,
   readTenantAuthView,
 } from "@/lib/db";
-import { hashPassword } from "@/lib/password";
 import {
   ActiveSession,
   SubscriptionPlanId,
-  TenantStatus,
   UserProfile,
 } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+
+const selfSignupEnabled = () => process.env.ALLOW_SELF_SIGNUP?.trim().toLowerCase() === "true";
 
 function computeInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -72,6 +70,10 @@ async function handleGet(request: Request) {
   const url = new URL(request.url);
   const checkSlug = url.searchParams.get("checkSlug")?.trim().toLowerCase();
 
+  if (checkSlug !== undefined && checkSlug !== null && !selfSignupEnabled()) {
+    // Not public: it would let anyone list which businesses use StackLyra.
+    return NextResponse.json({ error: "Not available." }, { status: 404, headers: cors });
+  }
   if (checkSlug) {
     const cleanSlug = checkSlug.replace(/[^a-z0-9-]/g, "");
     const existing = await findTenantStrict(cleanSlug);
@@ -92,25 +94,12 @@ async function handleGet(request: Request) {
     );
   }
 
+  // Tenant sessions only ever see their own organization. The list of all organizations lives
+  // in the separate platform console (/platform-admin, /api/platform/*).
   const callerDb = await readTenantAuthView(verified.decoded.tid || DEFAULT_TENANT_ID);
-  const caller = callerDb.users.find((u) => u.id === verified.decoded.sub);
-  const isPlatformOwner =
-    Boolean(caller?.isPlatformAdmin) && callerDb.tenant.id === DEFAULT_TENANT_ID;
-
-  if (!isPlatformOwner) {
-    return NextResponse.json(
-      {
-        tenant: callerDb.tenant,
-        plans: Object.values(SAAS_PLANS),
-      },
-      { headers: cors }
-    );
-  }
-
   return NextResponse.json(
     {
-      isPlatformAdmin: true,
-      tenants: await listTenantsRegistry(),
+      tenant: callerDb.tenant,
       plans: Object.values(SAAS_PLANS),
     },
     { headers: cors }
@@ -130,171 +119,47 @@ export async function POST(request: Request) {
     const action = String(body.action || "REGISTER_WORKSPACE");
 
     if (action === "UPDATE_SUBSCRIPTION") {
-      const verified = await readVerifiedJwtCookie();
-      if (!verified) {
-        return NextResponse.json(
-          { error: "Authentication required" },
-          { status: 401, headers: cors }
-        );
-      }
-
-      const callerDb = await readTenantAuthView(
-        verified.decoded.tid || DEFAULT_TENANT_ID
-      );
-      const caller = callerDb.users.find((u) => u.id === verified.decoded.sub);
-      // Plan / status changes grant paid entitlements, so only the platform owner may make
-      // them manually. Tenant owners upgrade through checkout, which reaches us via the
-      // signed billing webhook.
-      const isPlatformOwner =
-        Boolean(caller?.isPlatformAdmin) &&
-        callerDb.tenant.id === DEFAULT_TENANT_ID;
-      if (!caller || !isPlatformOwner) {
-        return NextResponse.json(
-          {
-            error:
-              "Plan changes are applied after payment is confirmed. Contact StackLyra billing to upgrade.",
-          },
-          { status: 403, headers: cors }
-        );
-      }
-
-      const targetTenantId =
-        typeof body.targetTenantId === "string"
-          ? body.targetTenantId
-          : callerDb.tenant.id;
-
-      // Strict lookup: an unknown id must not silently fall back to the flagship tenant.
-      const targetTenant = await findTenantStrict(targetTenantId);
-      if (!targetTenant) {
-        return NextResponse.json(
-          { error: `Tenant "${targetTenantId}" not found.` },
-          { status: 404, headers: cors }
-        );
-      }
-      const allowedStatuses: TenantStatus[] = [
-        "TRIALING",
-        "ACTIVE",
-        "PAST_DUE",
-        "SUSPENDED",
-      ];
-      const nextStatus: TenantStatus = allowedStatuses.includes(
-        body.status as TenantStatus
-      )
-        ? (body.status as TenantStatus)
-        : "ACTIVE";
-
-      const { db: targetDb } = await withTransaction(
-        (txDb) => {
-          const nextPlanId = (body.planId ||
-            txDb.tenant.planId) as SubscriptionPlanId;
-          if (!SAAS_PLANS[nextPlanId]) {
-            throw new Error(`Invalid SaaS plan tier: ${nextPlanId}`);
-          }
-          const updatedSub = buildTenantSubscription(
-            nextPlanId,
-            nextStatus,
-            body.billingCycle === "ANNUAL" ? "ANNUAL" : "MONTHLY",
-            body.provider || "MANUAL_IBFT"
-          );
-          txDb.tenant = {
-            ...txDb.tenant,
-            planId: nextPlanId,
-            status: nextStatus,
-            subscription: updatedSub,
-            updatedAt: new Date().toISOString(),
-          };
-        },
-        undefined,
-        targetTenant.id,
-        { readBack: false }
-      );
-
+      // Plan / status changes grant paid entitlements. Tenants upgrade through checkout (the
+      // signed billing webhook); manual changes are made only from the platform console.
       return NextResponse.json(
         {
-          tenant: targetDb.tenant,
-          tenants: await listTenantsRegistry(),
+          error:
+            "Plan changes are applied after payment is confirmed. Contact StackLyra billing to upgrade.",
         },
-        { headers: cors }
+        { status: 403, headers: cors }
       );
     }
 
-    // Default: REGISTER_WORKSPACE (Self-Serve SaaS Onboarding)
-    const organizationName = String(body.organizationName || "").trim();
-    const rawSlug = String(body.slug || organizationName)
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9-]/g, "-")
-      .replace(/-+/g, "-")
-      .replace(/^-|-$/g, "");
-    const ownerName = String(body.ownerName || "").trim();
-    const ownerEmail = String(body.ownerEmail || "")
-      .trim()
-      .toLowerCase();
-    const ownerUsername =
-      String(body.ownerUsername || "")
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9._-]/g, "") || ownerEmail.split("@")[0];
-    const password = String(body.password || "");
-    const planId = (
-      ["starter", "growth", "enterprise"].includes(String(body.planId))
-        ? body.planId
-        : "growth"
-    ) as SubscriptionPlanId;
-    const segment = (
-      ["RESTAURANT", "RETAIL", "HYBRID"].includes(String(body.segment))
-        ? body.segment
-        : "HYBRID"
-    ) as "RESTAURANT" | "RETAIL" | "HYBRID";
+    // REGISTER_WORKSPACE: public self-serve signup. Off by default: workspaces are created by
+    // StackLyra from the platform console (/platform-admin). Set ALLOW_SELF_SIGNUP=true to offer
+    // public trials.
+    if (!selfSignupEnabled()) {
+      return NextResponse.json(
+        {
+          error:
+            "New workspaces are set up by StackLyra. Contact us to get started.",
+          code: "SIGNUP_DISABLED",
+        },
+        { status: 403, headers: cors }
+      );
+    }
+    let created: Awaited<ReturnType<typeof createWorkspace>>;
+    try {
+      created = await createWorkspace(body, { allowActiveStatus: false });
+    } catch (inputErr) {
+      if (inputErr instanceof WorkspaceInputError) {
+        return NextResponse.json({ error: inputErr.message }, { status: 400, headers: cors });
+      }
+      throw inputErr;
+    }
+    const { tenant, db, owner: ownerUser } = created;
 
-    if (!organizationName || organizationName.length < 2) {
-      throw new Error("Business / Organization name must be at least 2 characters.");
-    }
-    if (!rawSlug || rawSlug.length < 2) {
-      throw new Error("Workspace URL slug must be at least 2 characters.");
-    }
-    if (!ownerName || ownerName.length < 2) {
-      throw new Error("Owner full name is required.");
-    }
-    if (!ownerEmail || !ownerEmail.includes("@")) {
-      throw new Error("Valid owner email address is required.");
-    }
-    if (password.length < 8) {
-      throw new Error("Owner password must be at least 8 characters.");
-    }
-
-    const ownerUser: UserProfile = {
-      id: `user-owner-${Date.now()}`,
-      tenantId: `ten-${rawSlug}`,
-      tenantSlug: rawSlug,
-      branchId: DEFAULT_BRANCH_ID,
-      name: ownerName,
-      username: ownerUsername,
-      role: "ADMIN",
-      membershipRole: "OWNER",
-      isPlatformAdmin: false,
-      title: "Workspace Owner & Super Admin",
-      email: ownerEmail,
-      pin: "",
-      authType: "PASSWORD",
-      isDemoAccount: false,
-      passwordHash: hashPassword(password),
-      passwordUpdatedInDb: true,
-      avatarInitials: computeInitials(ownerName),
-      badgeColor: "crimson",
-      granularPermissions: ROLE_PERMISSION_MATRIX.ADMIN,
-      permissions: buildRoleLegacyPermissions("ADMIN"),
-    };
-
-    const { tenant, db } = await provisionNewTenantWorkspaceAsync({
-      organizationName,
-      slug: rawSlug,
-      segment,
-      planId,
-      ownerUser,
+    const sessionId = await issueTenantSession({
+      tenantId: tenant.id,
+      userId: ownerUser.id,
+      ttlSeconds: 8 * 60 * 60,
+      authMethod: "JWT_PIN",
     });
-
-    const sessionId = `SES-${Date.now().toString().slice(-6)}`;
     const { token, fullPayload } = signJwt(
       {
         sub: ownerUser.id,
