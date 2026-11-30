@@ -82,7 +82,7 @@ export function OutlinedTextField({
             readOnly={readOnly}
             placeholder={placeholder}
             onChange={(e) => onChange?.(e.target.value)}
-            className="w-full px-3.5 py-3 bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none resize-y"
+            className="w-full px-3.5 py-3 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none resize-y"
           />
         ) : (
           <input
@@ -91,7 +91,7 @@ export function OutlinedTextField({
             readOnly={readOnly}
             placeholder={placeholder}
             onChange={(e) => onChange?.(e.target.value)}
-            className={`w-full h-12 px-3.5 pt-0.5 bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none ${
+            className={`w-full h-12 px-3.5 pt-0.5 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none ${
               mono ? "font-mono" : ""
             } ${readOnly ? "text-md-on-surface-variant" : ""}`}
           />

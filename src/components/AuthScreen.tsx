@@ -267,7 +267,7 @@ export default function AuthScreen({ onAuthSuccess }: AuthScreenProps) {
                     setPassword(e.target.value);
                   }}
                   placeholder="Your password"
-                  className="w-full h-12 pl-3.5 pr-11 bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none"
+                  className="w-full h-12 pl-3.5 pr-11 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none"
                 />
                 <button
                   type="button"
