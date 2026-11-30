@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import QRCode from "qrcode";
 import {
   Activity,
   Building2,
@@ -149,6 +150,36 @@ function Alert({ children, tone = "error" }: { children: React.ReactNode; tone?:
     <div role={tone === "error" ? "alert" : "status"} className={`rounded-2xl px-4 py-3 text-sm ${cls}`}>
       {children}
     </div>
+  );
+}
+
+/**
+ * QR code for the authenticator app, drawn in the browser: the 2FA key is never sent to a
+ * third-party QR service. Always dark-on-white so phone cameras read it in dark mode too.
+ */
+function TotpQrCode({ uri }: { uri: string }) {
+  const [svg, setSvg] = useState("");
+  useEffect(() => {
+    let alive = true;
+    QRCode.toString(uri, { type: "svg", errorCorrectionLevel: "M", margin: 1, color: { dark: "#111111", light: "#ffffff" } })
+      .then((markup) => {
+        if (alive) setSvg(markup);
+      })
+      .catch(() => {
+        if (alive) setSvg("");
+      });
+    return () => {
+      alive = false;
+    };
+  }, [uri]);
+  if (!svg) return null;
+  return (
+    <div
+      role="img"
+      aria-label="QR code to add StackLyra Platform to your authenticator app"
+      className="w-48 h-48 p-2 rounded-xl bg-white shadow-(--md-elevation-1) [&>svg]:w-full [&>svg]:h-full"
+      dangerouslySetInnerHTML={{ __html: svg }}
+    />
   );
 }
 
@@ -381,7 +412,13 @@ export function PlatformAdminApp() {
           <li className="flex gap-3">
             <span className="w-6 h-6 rounded-full bg-md-primary-container text-md-on-primary-container text-xs font-semibold flex items-center justify-center shrink-0">2</span>
             <div className="space-y-2 min-w-0 flex-1">
-              <span>In the app, choose <b>Add account → Enter a setup key</b> and enter:</span>
+              <span>In the app, choose <b>Add account → Scan a QR code</b> and scan this:</span>
+              <div className="flex justify-center py-1">
+                <TotpQrCode uri={stage.otpauthUri} />
+              </div>
+              <span className="block text-xs text-md-on-surface-variant">
+                Can&apos;t scan? Choose <b>Enter a setup key</b> instead and type:
+              </span>
               <div className="rounded-xl bg-md-surface-container-low p-3 space-y-1.5">
                 <div className="text-xs text-md-on-surface-variant">Account name: <b className="text-md-on-surface">StackLyra Platform</b></div>
                 <div className="font-mono text-sm break-all text-md-on-surface select-all">{grouped}</div>

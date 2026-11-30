@@ -46,12 +46,24 @@ export function encryptSecret(plain: string): string {
   return ["v1", iv.toString("base64url"), tag.toString("base64url"), enc.toString("base64url")].join(".");
 }
 
+/** The stored 2FA secret can't be decrypted: almost always because PLATFORM_SECRET / JWT_SECRET changed. */
+export class SecretKeyMismatchError extends Error {
+  constructor() {
+    super("Stored 2FA secret cannot be decrypted with the current server key.");
+    this.name = "SecretKeyMismatchError";
+  }
+}
+
 export function decryptSecret(sealed: string): string {
   const [v, iv, tag, data] = sealed.split(".");
-  if (v !== "v1" || !iv || !tag || !data) throw new Error("Unreadable secret.");
-  const decipher = crypto.createDecipheriv("aes-256-gcm", deriveKey("totp-secret-v1"), Buffer.from(iv, "base64url"));
-  decipher.setAuthTag(Buffer.from(tag, "base64url"));
-  return Buffer.concat([decipher.update(Buffer.from(data, "base64url")), decipher.final()]).toString("utf8");
+  if (v !== "v1" || !iv || !tag || !data) throw new SecretKeyMismatchError();
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", deriveKey("totp-secret-v1"), Buffer.from(iv, "base64url"));
+    decipher.setAuthTag(Buffer.from(tag, "base64url"));
+    return Buffer.concat([decipher.update(Buffer.from(data, "base64url")), decipher.final()]).toString("utf8");
+  } catch {
+    throw new SecretKeyMismatchError();
+  }
 }
 
 /** Opaque random token (session cookies). Only its hash is stored. */

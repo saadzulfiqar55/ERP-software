@@ -31,6 +31,7 @@ import {
 import { findUserAcrossTenantsAsync } from "@/lib/db";
 import { hashPassword, timingSafeEqualStrings, verifyPassword } from "@/lib/password";
 import {
+  SecretKeyMismatchError,
   decryptSecret,
   encryptSecret,
   generateRecoveryCodes,
@@ -302,6 +303,17 @@ export async function POST(request: Request) {
 
 function errorResponse(err: unknown) {
   if (err instanceof PlatformHttpError) return json({ error: err.message }, err.status);
+  if (err instanceof SecretKeyMismatchError) {
+    console.error("[platform] 2FA secret unreadable: PLATFORM_SECRET or JWT_SECRET changed since 2FA was set up.");
+    return json(
+      {
+        error:
+          "Two-factor authentication can't be checked because the server's secret key changed after 2FA was set up. Restore the previous PLATFORM_SECRET, or reset 2FA for this account in the database and sign in again to set it up.",
+        restart: true,
+      },
+      409
+    );
+  }
   const dataLayer = mapDataLayerError(err);
   if (dataLayer) return json(dataLayer.body, dataLayer.status);
   console.error("[platform] auth failed:", err);
