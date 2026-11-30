@@ -5,7 +5,7 @@ import { StatusChip, StatusChipVariant } from "./Chip";
 
 /**
  * Material 3 Expressive Card
- * Generous 28px corner radius (`rounded-[28px]`) with warm tonal elevation and spring lift.
+ * Responsive padding (`p-4 sm:p-6`), `min-w-0` to prevent grid blowout, and subtle unclipped hover lift.
  */
 export function Card({
   children,
@@ -24,12 +24,12 @@ export function Card({
       : "border-0 bg-md-surface-container-lowest shadow-(--md-card-shadow)";
 
   const interactiveClass = interactive
-    ? "hover:-translate-y-1 hover:scale-[1.012] hover:shadow-(--md-card-shadow-hover) active:scale-[0.99]"
+    ? "hover:-translate-y-0.5 hover:shadow-(--md-card-shadow-hover) active:scale-[0.99]"
     : "";
 
   return (
     <div
-      className={`rounded-[26px] p-6 transition-all duration-300 ${surfaceClass} ${interactiveClass} ${className}`}
+      className={`min-w-0 rounded-[22px] sm:rounded-[26px] p-4 sm:p-6 transition-all duration-200 ${surfaceClass} ${interactiveClass} ${className}`}
     >
       {children}
     </div>
@@ -38,7 +38,7 @@ export function Card({
 
 /**
  * Material 3 Expressive StatCard (Editorial KPI Tile)
- * Bold Bricolage Grotesque display numerals paired with expressive squircle icon badges.
+ * Scales KPI display numerals gracefully across phones, tablets, and desktop grids.
  */
 export function StatCard({
   label,
@@ -64,19 +64,19 @@ export function StatCard({
   }[chipVariant];
 
   return (
-    <Card interactive className="flex flex-col justify-between gap-4">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-sm font-semibold text-md-on-surface-variant">
+    <Card interactive className="flex flex-col justify-between gap-3.5 sm:gap-4">
+      <div className="flex items-center justify-between gap-3 min-w-0">
+        <span className="text-sm font-semibold text-md-on-surface-variant truncate">
           {label}
         </span>
         <div
-          className={`w-11 h-11 rounded-[16px] flex items-center justify-center shrink-0 shadow-2xs ${iconContainerClass}`}
+          className={`w-10 h-10 sm:w-11 sm:h-11 rounded-[14px] sm:rounded-[16px] flex items-center justify-center shrink-0 ${iconContainerClass}`}
         >
           {icon}
         </div>
       </div>
 
-      <div className="font-display text-[32px] leading-[38px] font-bold text-md-on-surface tabular-nums tracking-[-0.03em]">
+      <div className="font-display text-2xl sm:text-[28px] 2xl:text-[32px] leading-tight font-bold text-md-on-surface tabular-nums tracking-[-0.03em] break-words">
         {value}
       </div>
 

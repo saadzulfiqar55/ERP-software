@@ -397,7 +397,7 @@ export default function InvoicesView({
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             <Button
               variant="outlined"
               onClick={() => handleSaveOrSendInvoice("DRAFT")}
@@ -912,7 +912,7 @@ export default function InvoicesView({
               {selectedIds.length} invoice{selectedIds.length > 1 ? "s" : ""}{" "}
               selected
             </span>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="tonal"
                 size="sm"

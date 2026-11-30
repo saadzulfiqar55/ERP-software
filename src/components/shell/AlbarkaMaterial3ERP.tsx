@@ -2564,7 +2564,7 @@ export function AlbarkaMaterial3ERP({
       {/* 1. MATERIAL 3 NAVIGATION DRAWER (≥1024px: 264px, 600-1023px: 80px)  */}
       {/* =================================================================== */}
       <aside className="hidden sm:flex flex-col justify-between shrink-0 sticky top-0 h-screen z-30 bg-md-surface-container-low border-r border-md-divider w-20 lg:w-[264px] p-3">
-        <div className="space-y-4 overflow-y-auto">
+        <div className="space-y-4 overflow-y-auto -mx-1.5 px-1.5 pb-2">
           {/* Brand Row */}
           <div className="flex items-center gap-3 px-2 py-2">
             <StackLyraLogo size={40} className="shrink-0" />
@@ -2738,9 +2738,9 @@ export function AlbarkaMaterial3ERP({
         >
           <aside
             onClick={(e) => e.stopPropagation()}
-            className="w-[264px] h-full bg-md-surface-container-low p-4 flex flex-col justify-between"
+            className="w-[272px] max-w-[85vw] h-full bg-md-surface-container-low p-4 flex flex-col justify-between"
           >
-            <div className="space-y-4 overflow-y-auto">
+            <div className="space-y-4 overflow-y-auto -mx-1.5 px-1.5 pb-2">
               <div className="flex items-center justify-between px-2">
                 <div className="flex items-center gap-3">
                   <StackLyraLogo size={40} className="shrink-0" />
@@ -2800,28 +2800,28 @@ export function AlbarkaMaterial3ERP({
             />
           </div>
 
-          {/* Right Side 48px Touch-Target Action Icons & User Menu */}
-          <div className="flex items-center gap-1 sm:gap-2 relative">
+          {/* Right Side Touch-Target Action Icons & User Menu (shrink-0 prevents squishing on phones) */}
+          <div className="flex items-center gap-1 sm:gap-2 relative shrink-0">
             {(!isOnline || syncQueue.length > 0) && (
               <button
                 type="button"
                 onClick={() => void flushSyncQueue()}
                 title="Click to sync pending offline changes"
-                className={`px-2.5 py-1 rounded-full text-xs font-medium border flex items-center gap-1.5 transition ${
+                className={`px-2.5 py-1 rounded-full text-xs font-semibold border flex items-center shrink-0 whitespace-nowrap gap-1.5 transition ${
                   !isOnline
                     ? "bg-md-error-container text-md-on-error-container border-md-error/30"
                     : "bg-md-warning-container text-md-on-warning-container border-md-outline-variant"
                 }`}
               >
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${syncingQueue ? "animate-spin" : ""}`}
+                  className={`w-3.5 h-3.5 shrink-0 ${syncingQueue ? "animate-spin" : ""}`}
                 />
                 <span>
                   {!isOnline
                     ? `Offline${syncQueue.length > 0 ? ` (${syncQueue.length})` : ""}`
                     : syncingQueue
                     ? "Syncing…"
-                    : `Sync ${syncQueue.length} queued`}
+                    : `Sync ${syncQueue.length}`}
                 </span>
               </button>
             )}
@@ -2836,7 +2836,7 @@ export function AlbarkaMaterial3ERP({
               <HelpCircle className="w-5 h-5" strokeWidth={1.8} />
             </Button>
 
-            <div className="relative hidden sm:block">
+            <div className="relative hidden sm:block shrink-0">
               <Button
                 variant="icon"
                 aria-label="Notifications"
@@ -2855,7 +2855,7 @@ export function AlbarkaMaterial3ERP({
               type="button"
               aria-label="User profile and workspace menu"
               onClick={() => setAvatarMenuOpen((prev) => !prev)}
-              className="w-12 h-12 rounded-full flex items-center justify-center hover:bg-md-surface-container-high transition"
+              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full flex items-center justify-center shrink-0 hover:bg-md-surface-container-high transition"
             >
               <Avatar initials={currentUser.avatarInitials} variant="tertiary" />
             </button>
@@ -3041,13 +3041,13 @@ export function AlbarkaMaterial3ERP({
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <form
                         onSubmit={handleBarcodeScan}
-                        className="flex items-center gap-2 flex-1 max-w-sm"
+                        className="flex items-center gap-2 flex-1 min-w-0 w-full sm:w-auto sm:max-w-sm"
                       >
                         <CompactField
                           value={barcodeInput}
                           onChange={setBarcodeInput}
                           placeholder="Scan barcode or SKU (101, 501)…"
-                          className="flex-1"
+                          className="flex-1 min-w-0"
                         />
                         <Button type="submit" variant="tonal" size="sm">
                           Add SKU
@@ -3058,11 +3058,11 @@ export function AlbarkaMaterial3ERP({
                         value={searchQuery}
                         onChange={setSearchQuery}
                         placeholder="Filter Karahi, BBQ, Pulao, Halwa…"
-                        className="w-full sm:w-64"
+                        className="w-full sm:w-64 min-w-0"
                       />
                     </div>
 
-                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                    <div className="flex items-center gap-2 overflow-x-auto py-1.5 px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                       {categories.map((cat) => (
                         <FilterChip
                           key={cat}

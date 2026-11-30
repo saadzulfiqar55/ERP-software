@@ -185,10 +185,10 @@ export default function AuthScreen({ onAuthSuccess }: AuthScreenProps) {
         </div>
 
         {/* Right: the sign-in form */}
-        <div className="lg:col-span-5 bg-md-surface-container-low p-6 sm:p-10 flex flex-col justify-center order-1 lg:order-2">
-          <form onSubmit={handleSubmit} className="space-y-4 max-w-xs mx-auto w-full">
+        <div className="lg:col-span-5 bg-md-surface-container-low p-5 sm:p-10 flex flex-col justify-center order-1 lg:order-2">
+          <form onSubmit={handleSubmit} className="space-y-4 max-w-sm mx-auto w-full">
             <div className="text-center">
-              <div className="w-13 h-13 rounded-[18px] bg-md-primary text-md-on-primary shadow-[0_6px_16px_rgba(255,91,31,0.32)] flex items-center justify-center mx-auto mb-3.5">
+              <div className="w-12 h-12 rounded-[16px] bg-md-primary text-md-on-primary shadow-[0_2px_6px_rgba(255,91,31,0.28)] flex items-center justify-center mx-auto mb-3">
                 <Lock className="w-5 h-5" strokeWidth={2} />
               </div>
               <h3 className="font-display text-[24px] leading-[30px] font-bold text-md-on-surface">Sign in</h3>

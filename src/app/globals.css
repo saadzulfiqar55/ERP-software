@@ -66,20 +66,20 @@
   --md-nav-active-text: #FAF8F3;
   --md-nav-active-icon: #FF5B1F;
   --md-nav-active-ring: rgba(14, 27, 61, 0.14);
-  --md-nav-active-shadow: 0 6px 16px -4px rgba(14, 27, 61, 0.30);
+  --md-nav-active-shadow: 0 2px 6px -1px rgba(14, 27, 61, 0.22);
 
   /* M3 Expressive Motion Springs */
   --md-spring-spatial: cubic-bezier(0.34, 1.56, 0.64, 1);
   --md-spring-expressive: cubic-bezier(0.22, 1, 0.36, 1);
   --md-spring-effects: cubic-bezier(0.2, 0, 0, 1);
 
-  /* Warm Navy-Tinted Layered Elevation */
-  --md-card-shadow: 0 0 0 1px rgba(14, 27, 61, 0.05), 0 2px 4px rgba(14, 27, 61, 0.04), 0 6px 18px -4px rgba(14, 27, 61, 0.06);
-  --md-card-shadow-hover: 0 0 0 1px rgba(255, 91, 31, 0.16), 0 4px 10px rgba(14, 27, 61, 0.06), 0 18px 34px -8px rgba(14, 27, 61, 0.14);
-  --md-tonal-shadow: 0 0 0 1px rgba(14, 27, 61, 0.04), 0 1px 3px rgba(14, 27, 61, 0.04);
-  --md-elevation-1: 0 1px 2px rgba(14, 27, 61, 0.06), 0 2px 6px rgba(14, 27, 61, 0.04);
-  --md-elevation-2: 0 2px 6px rgba(14, 27, 61, 0.08), 0 8px 20px -2px rgba(14, 27, 61, 0.08);
-  --md-elevation-3: 0 6px 14px rgba(14, 27, 61, 0.10), 0 22px 48px -8px rgba(14, 27, 61, 0.22);
+  /* Warm Navy-Tinted Layered Elevation (tight, unclipped bounds) */
+  --md-card-shadow: 0 0 0 1px rgba(14, 27, 61, 0.06), 0 1px 3px rgba(14, 27, 61, 0.05), 0 4px 10px -3px rgba(14, 27, 61, 0.05);
+  --md-card-shadow-hover: 0 0 0 1px rgba(255, 91, 31, 0.22), 0 4px 12px -2px rgba(14, 27, 61, 0.11);
+  --md-tonal-shadow: 0 0 0 1px rgba(14, 27, 61, 0.04), 0 1px 2px rgba(14, 27, 61, 0.04);
+  --md-elevation-1: 0 1px 2px rgba(14, 27, 61, 0.06), 0 1px 4px rgba(14, 27, 61, 0.04);
+  --md-elevation-2: 0 2px 6px rgba(14, 27, 61, 0.08), 0 6px 14px -3px rgba(14, 27, 61, 0.08);
+  --md-elevation-3: 0 6px 14px rgba(14, 27, 61, 0.10), 0 18px 36px -8px rgba(14, 27, 61, 0.20);
   --md-scrim: rgba(14, 27, 61, 0.46);
 }
 
@@ -130,14 +130,14 @@
   --md-nav-active-text: #FFFFFF;
   --md-nav-active-icon: #FF5B1F;
   --md-nav-active-ring: rgba(255, 91, 31, 0.50);
-  --md-nav-active-shadow: 0 6px 20px -4px rgba(255, 91, 31, 0.22), inset 0 0 0 1px rgba(255, 91, 31, 0.45);
+  --md-nav-active-shadow: 0 2px 8px -1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 91, 31, 0.48);
 
-  --md-card-shadow: 0 4px 18px rgba(0, 0, 0, 0.65), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
-  --md-card-shadow-hover: 0 14px 32px rgba(0, 0, 0, 0.8), inset 0 0 0 1px rgba(255, 91, 31, 0.35);
-  --md-tonal-shadow: 0 2px 8px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --md-elevation-1: 0 2px 6px rgba(0, 0, 0, 0.6), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --md-elevation-2: 0 4px 14px rgba(0, 0, 0, 0.7), 0 8px 24px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
-  --md-elevation-3: 0 12px 28px rgba(0, 0, 0, 0.78), 0 28px 60px -8px rgba(0, 0, 0, 0.85), inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --md-card-shadow: 0 2px 10px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --md-card-shadow-hover: 0 6px 16px -2px rgba(0, 0, 0, 0.7), inset 0 0 0 1px rgba(255, 91, 31, 0.36);
+  --md-tonal-shadow: 0 1px 4px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
+  --md-elevation-1: 0 1px 4px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --md-elevation-2: 0 3px 10px rgba(0, 0, 0, 0.65), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --md-elevation-3: 0 10px 24px rgba(0, 0, 0, 0.78), 0 22px 48px -8px rgba(0, 0, 0, 0.85), inset 0 0 0 1px rgba(255, 255, 255, 0.09);
   --md-scrim: rgba(0, 0, 0, 0.78);
 }
 

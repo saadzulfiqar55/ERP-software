@@ -11,7 +11,7 @@ export type StatusChipVariant =
   | "error";
 
 /**
- * Material 3 Expressive StatusChip (Soft expressive pill badge)
+ * Material 3 Expressive StatusChip (Soft expressive pill badge, never shrinks/wraps)
  */
 export function StatusChip({
   label,
@@ -30,7 +30,7 @@ export function StatusChip({
 
   return (
     <span
-      className={`border-0 inline-flex items-center px-3 py-1 rounded-full text-xs font-semibold leading-none tracking-[0.01em] select-none ${styles}`}
+      className={`border-0 inline-flex items-center shrink-0 whitespace-nowrap px-2.5 sm:px-3 py-1 rounded-full text-xs font-semibold leading-none tracking-[0.01em] select-none ${styles}`}
     >
       {label}
     </span>
@@ -62,7 +62,7 @@ export function mapInvoiceStatusToChipVariant(
 
 /**
  * Material 3 Expressive FilterChip
- * Morphs shape between rounded-xl (unselected) and full pill (selected) for high-clarity scanning.
+ * Morphs shape between rounded-xl (unselected) and full pill (selected) with tight unclipped elevation.
  */
 export function FilterChip({
   label,
@@ -80,10 +80,10 @@ export function FilterChip({
       type="button"
       onClick={onClick}
       aria-pressed={selected}
-      className={`border-0 h-9 px-4 inline-flex items-center gap-1.5 text-xs font-semibold tracking-[0.01em] select-none active:scale-[0.96] ${
+      className={`border-0 h-9 px-3.5 sm:px-4 inline-flex items-center shrink-0 whitespace-nowrap gap-1.5 text-xs font-semibold tracking-[0.01em] select-none active:scale-[0.96] ${
         selected
-          ? "rounded-full bg-md-primary text-md-on-primary shadow-[0_4px_12px_rgba(255,91,31,0.28)] hover:bg-md-primary-strong hover:-translate-y-px"
-          : "rounded-xl bg-md-surface-container-low text-md-on-surface-variant hover:bg-md-surface-container-high hover:text-md-on-surface hover:-translate-y-px"
+          ? "rounded-full bg-md-primary text-md-on-primary shadow-[0_1px_4px_rgba(255,91,31,0.26)] hover:bg-md-primary-strong"
+          : "rounded-xl bg-md-surface-container-low text-md-on-surface-variant hover:bg-md-surface-container-high hover:text-md-on-surface"
       }`}
     >
       {selected && (
@@ -99,7 +99,8 @@ export function FilterChip({
 
 /**
  * Material 3 Expressive Connected Button Group / SegmentedButton
- * Uses StackLyra Deep Navy / Warm Apricot active pill contrast.
+ * Horizontally scrollable on small screens (`max-w-full overflow-x-auto`) with `shrink-0` items
+ * so segments never crush or wrap on mobile viewports.
  */
 export function SegmentedButton<T extends string>({
   options,
@@ -113,7 +114,7 @@ export function SegmentedButton<T extends string>({
   return (
     <div
       role="group"
-      className="border-0 inline-flex rounded-full p-1 bg-md-surface-container-low shadow-[inset_0_1px_2px_rgba(14,27,61,0.06)] gap-0.5"
+      className="border-0 inline-flex max-w-full overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rounded-full p-1 bg-md-surface-container-low gap-0.5"
     >
       {options.map((opt) => {
         const isSelected = opt.value === value;
@@ -123,17 +124,17 @@ export function SegmentedButton<T extends string>({
             type="button"
             onClick={() => onChange(opt.value)}
             aria-pressed={isSelected}
-            className={`border-0 h-9 px-4 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 select-none active:scale-[0.97] ${
+            className={`border-0 h-9 px-3 sm:px-4 rounded-full text-xs font-semibold inline-flex items-center shrink-0 whitespace-nowrap gap-1.5 select-none active:scale-[0.97] ${
               isSelected
-                ? "bg-md-on-surface text-md-surface shadow-[0_3px_10px_rgba(14,27,61,0.18)]"
+                ? "bg-md-on-surface text-md-surface shadow-xs"
                 : "text-md-on-surface-variant hover:text-md-on-surface hover:bg-md-surface-container-lowest/80"
             }`}
           >
             {isSelected ? (
-              <Check className="w-3.5 h-3.5 text-md-primary" strokeWidth={2.6} />
-            ) : (
-              opt.icon ?? null
-            )}
+              <Check className="w-3.5 h-3.5 shrink-0 text-md-primary" strokeWidth={2.6} />
+            ) : opt.icon ? (
+              <span className="shrink-0 flex items-center">{opt.icon}</span>
+            ) : null}
             <span>{opt.label}</span>
           </button>
         );

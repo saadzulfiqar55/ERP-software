@@ -303,67 +303,71 @@ export default function DashboardView({
             </div>
           </div>
 
-          {/* Interactive SVG / CSS Bar Chart with Y-Axis & Tooltip */}
-          <div className="flex gap-4 items-end h-64 pt-6 pb-2">
-            {/* Y-Axis Labels */}
-            <div className="flex flex-col justify-between h-full text-xs font-mono text-md-on-surface-variant tabular-nums pr-2 select-none">
-              <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr) : "—"}</span>
-              <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr * 0.75) : "—"}</span>
-              <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr * 0.5) : "—"}</span>
-              <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr * 0.25) : "—"}</span>
-              <span>0</span>
-            </div>
+          {/* Interactive SVG / CSS Bar Chart with Y-Axis & Tooltip (scrolls cleanly on narrow phones) */}
+          <div className="overflow-x-auto -mx-2 px-2 pb-1">
+            <div className="min-w-[440px]">
+              <div className="flex gap-3 sm:gap-4 items-end h-60 sm:h-64 pt-6 pb-2">
+                {/* Y-Axis Labels */}
+                <div className="flex flex-col justify-between h-full text-xs font-mono text-md-on-surface-variant tabular-nums pr-2 select-none shrink-0">
+                  <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr) : "—"}</span>
+                  <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr * 0.75) : "—"}</span>
+                  <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr * 0.5) : "—"}</span>
+                  <span>{maxBarMinor > 1 ? formatAxisTick(maxBarPkr * 0.25) : "—"}</span>
+                  <span>0</span>
+                </div>
 
-            {/* 12 Bars */}
-            <div className="flex-1 grid grid-cols-12 gap-2 sm:gap-3 items-end h-full border-b border-l border-md-divider pl-2 pb-1">
-              {monthlyRevenue.map((point) => {
-                const heightPct =
-                  point.revenueMinor > 0
-                    ? Math.max(4, Math.round((point.revenueMinor / maxBarMinor) * 100))
-                    : 0;
-                const isHovered = hoveredMonth === point.month;
+                {/* 12 Bars */}
+                <div className="flex-1 grid grid-cols-12 gap-2 sm:gap-3 items-end h-full border-b border-l border-md-divider pl-2 pb-1">
+                  {monthlyRevenue.map((point) => {
+                    const heightPct =
+                      point.revenueMinor > 0
+                        ? Math.max(4, Math.round((point.revenueMinor / maxBarMinor) * 100))
+                        : 0;
+                    const isHovered = hoveredMonth === point.month;
 
-                return (
-                  <div
-                    key={point.month}
-                    onMouseEnter={() => setHoveredMonth(point.month)}
-                    onMouseLeave={() => setHoveredMonth(null)}
-                    className="relative flex flex-col items-center justify-end h-full group"
-                  >
-                    {/* Tooltip on hover */}
-                    {isHovered && (
-                      <div className="absolute -top-10 z-20 px-2.5 py-1 rounded-lg bg-md-on-surface text-md-surface text-[11px] font-mono whitespace-nowrap shadow-sm">
-                        {point.month}: {formatMinorMoney(point.revenueMinor, "PKR")}
+                    return (
+                      <div
+                        key={point.month}
+                        onMouseEnter={() => setHoveredMonth(point.month)}
+                        onMouseLeave={() => setHoveredMonth(null)}
+                        className="relative flex flex-col items-center justify-end h-full group"
+                      >
+                        {/* Tooltip on hover */}
+                        {isHovered && (
+                          <div className="absolute -top-10 z-20 px-2.5 py-1 rounded-lg bg-md-on-surface text-md-surface text-[11px] font-mono whitespace-nowrap shadow-sm">
+                            {point.month}: {formatMinorMoney(point.revenueMinor, "PKR")}
+                          </div>
+                        )}
+
+                        <div
+                          style={{ height: `${heightPct}%` }}
+                          className={`w-full max-w-[36px] rounded-t-lg transition-all duration-200 ${
+                            point.isCurrent
+                              ? "bg-md-primary-strong"
+                              : "bg-md-primary-container group-hover:bg-md-primary"
+                          }`}
+                        />
                       </div>
-                    )}
+                    );
+                  })}
+                </div>
+              </div>
 
-                    <div
-                      style={{ height: `${heightPct}%` }}
-                      className={`w-full max-w-[36px] rounded-t-lg transition-all duration-200 ${
-                        point.isCurrent
-                          ? "bg-md-primary-strong"
-                          : "bg-md-primary-container group-hover:bg-md-primary"
-                      }`}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Month X-Axis Labels */}
-          <div className="flex gap-4 pl-10 pt-2">
-            <div className="flex-1 grid grid-cols-12 gap-2 sm:gap-3 text-center text-xs text-md-on-surface-variant font-medium">
-              {monthlyRevenue.map((point) => (
-                <span
-                  key={point.month}
-                  className={
-                    point.isCurrent ? "font-semibold text-md-primary-strong" : ""
-                  }
-                >
-                  {point.month}
-                </span>
-              ))}
+              {/* Month X-Axis Labels */}
+              <div className="flex gap-3 sm:gap-4 pl-10 pt-2">
+                <div className="flex-1 grid grid-cols-12 gap-2 sm:gap-3 text-center text-xs text-md-on-surface-variant font-medium">
+                  {monthlyRevenue.map((point) => (
+                    <span
+                      key={point.month}
+                      className={
+                        point.isCurrent ? "font-semibold text-md-primary-strong" : ""
+                      }
+                    >
+                      {point.month}
+                    </span>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
         </Card>
@@ -420,7 +424,7 @@ export default function DashboardView({
                       </div>
 
                       {(canAdjustStock || canViewLedger) && (
-                        <div className="flex items-center gap-2 pl-13">
+                        <div className="flex flex-wrap items-center gap-2 sm:pl-13">
                           {(canViewLedger ||
                             (task.type !== "OVERDUE_ALERT" &&
                               task.type !== "PERIOD_CLOSE")) && (
@@ -504,19 +508,19 @@ export default function DashboardView({
                       onClick={() => onSelectOrderReceipt?.(ord)}
                       className="hover:bg-md-surface-container-low cursor-pointer transition"
                     >
-                      <td className="py-3.5 pr-4 font-mono font-medium text-md-primary">
+                      <td className="py-3.5 pr-4 font-mono font-medium text-md-primary whitespace-nowrap">
                         {ord.invoiceNumber}
                       </td>
-                      <td className="py-3.5 px-4 text-md-on-surface">
+                      <td className="py-3.5 px-4 text-md-on-surface whitespace-nowrap">
                         {ord.customerName || "Walk-in Customer"}
                       </td>
-                      <td className="py-3.5 px-4 text-md-on-surface-variant text-xs">
+                      <td className="py-3.5 px-4 text-md-on-surface-variant text-xs whitespace-nowrap">
                         {formatIsoDate(ord.createdAt)}
                       </td>
-                      <td className="py-3.5 px-4 text-right font-mono font-medium tabular-nums text-md-on-surface">
+                      <td className="py-3.5 px-4 text-right font-mono font-medium tabular-nums text-md-on-surface whitespace-nowrap">
                         PKR {ord.taxBreakdown.grandTotal.toLocaleString()}
                       </td>
-                      <td className="py-3.5 pl-4 text-right">
+                      <td className="py-3.5 pl-4 text-right whitespace-nowrap">
                         <StatusChip
                           label={ord.praSyncStatus === "SYNCED" ? "Paid · PRA" : "Pending"}
                           variant={mapInvoiceStatusToChipVariant(ord.praSyncStatus)}
