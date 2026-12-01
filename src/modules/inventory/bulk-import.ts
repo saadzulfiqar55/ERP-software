@@ -231,7 +231,8 @@ function parseStation(raw: string): KitchenStation | null {
   if (s.includes("drink") || s.includes("beverage") || s.includes("bar")) return "BEVERAGES";
   if (s.includes("sweet") || s.includes("dessert") || s.includes("bakery") || s.includes("retail"))
     return "SWEET_RETAIL";
-  if (s.includes("karahi") || s.includes("handi") || s.includes("main")) return "KARAHI_HANDI";
+  if (s.includes("karahi") || s.includes("handi") || s.includes("main") || s.includes("kitchen"))
+    return "KARAHI_HANDI";
   return null;
 }
 

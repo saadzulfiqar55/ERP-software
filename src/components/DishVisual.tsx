@@ -2,6 +2,7 @@
 
 import React, { useRef } from "react";
 import { Product } from "@/lib/types";
+import { kitchenStationLabel } from "@/lib/kitchen-stations";
 import {
   Camera,
   Coffee,
@@ -28,19 +29,20 @@ export default function DishVisual({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const getStationMeta = () => {
+    const label = kitchenStationLabel(product.kitchenStation);
     switch (product.kitchenStation) {
-      case "KARAHI_HANDI":
-        return { label: "Karahi & Handi", Icon: Soup };
       case "BBQ_GRILL":
-        return { label: "Charcoal BBQ", Icon: Flame };
+        return { label, Icon: Flame };
       case "RICE_PULAO":
-        return { label: "Pulao & Rice", Icon: UtensilsCrossed };
+        return { label, Icon: UtensilsCrossed };
       case "TANDOOR":
-        return { label: "Live Tandoor", Icon: Croissant };
+        return { label, Icon: Croissant };
       case "SWEET_RETAIL":
-        return { label: "Retail & Sweets", Icon: Gift };
+        return { label, Icon: Gift };
+      case "BEVERAGES":
+        return { label, Icon: Coffee };
       default:
-        return { label: "Beverages", Icon: Coffee };
+        return { label, Icon: Soup };
     }
   };
 

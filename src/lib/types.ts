@@ -72,6 +72,14 @@ export interface TenantSubscription {
   features: SaaSFeatureKey[];
 }
 
+/** How a workspace presents itself inside the app and on receipts (set by the owner). */
+export interface TenantBranding {
+  /** Name shown in the app header and on receipts; falls back to the workspace name. */
+  displayName?: string;
+  /** Small PNG/JPEG/WebP logo as a data URL (resized in the browser, size-capped on the server). */
+  logoDataUrl?: string;
+}
+
 export interface TenantOrganization {
   id: string;
   slug: string;
@@ -83,6 +91,7 @@ export interface TenantOrganization {
   status: TenantStatus;
   planId: SubscriptionPlanId;
   subscription: TenantSubscription;
+  branding?: TenantBranding;
   createdAt: string;
   updatedAt: string;
 }

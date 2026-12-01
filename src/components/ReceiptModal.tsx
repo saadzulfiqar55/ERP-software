@@ -1,5 +1,6 @@
 "use client";
 
+import { kitchenStationLabel } from "@/lib/kitchen-stations";
 import React, { useState } from "react";
 import { Order, PRAConfig } from "@/lib/types";
 import { buildPRAPayload } from "@/lib/pra-client";
@@ -10,6 +11,10 @@ interface ReceiptModalProps {
   order: Order | null;
   praConfig: PRAConfig;
   onClose: () => void;
+  /** The business's own logo, printed at the top of the customer receipt. */
+  logoUrl?: string;
+  /** Owner-set business name; falls back to the name in the tax settings. */
+  businessName?: string;
 }
 
 function PRAQrMatrix({ value }: { value: string }) {
@@ -74,7 +79,7 @@ function PRAQrMatrix({ value }: { value: string }) {
   );
 }
 
-export default function ReceiptModal({ order, praConfig, onClose }: ReceiptModalProps) {
+export default function ReceiptModal({ order, praConfig, onClose, logoUrl, businessName }: ReceiptModalProps) {
   const [activeView, setActiveView] = useState<"CUSTOMER_BILL" | "KOT" | "PRA_JSON">(
     "CUSTOMER_BILL"
   );
@@ -162,8 +167,12 @@ export default function ReceiptModal({ order, praConfig, onClose }: ReceiptModal
               className="w-[340px] bg-md-surface-container-lowest text-md-on-surface p-5 rounded-2xl border border-md-outline-variant font-mono text-xs leading-relaxed"
             >
               <div className="text-center border-b-2 border-dashed border-md-on-surface pb-3">
+                {logoUrl && (
+                  // eslint-disable-next-line @next/next/no-img-element -- data URL logo
+                  <img src={logoUrl} alt="" className="mx-auto mb-2 max-h-16 max-w-[160px] object-contain" />
+                )}
                 <div className="text-base font-bold tracking-tight">
-                  {praConfig.restaurantName}
+                  {businessName || praConfig.restaurantName}
                 </div>
                 <div className="text-[11px] mt-1">{praConfig.branchName}</div>
                 <div className="text-[11px] mt-1 font-medium">
@@ -277,7 +286,7 @@ export default function ReceiptModal({ order, praConfig, onClose }: ReceiptModal
                     className="border border-md-outline-variant p-2.5 rounded-xl"
                   >
                     <div className="bg-md-secondary-container text-md-on-secondary-container px-2.5 py-1 font-bold text-[11px] rounded mb-2">
-                      STATION: {station.replace("_", " ")}
+                      STATION: {kitchenStationLabel(station).toUpperCase()}
                     </div>
                     <div className="space-y-2">
                       {items.map((item) => (

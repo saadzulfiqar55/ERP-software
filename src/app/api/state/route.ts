@@ -15,6 +15,7 @@ import {
   SaaSEntitlementError,
 } from "@/core/saas/entitlements";
 import { sanitizeNoSqlPayload } from "@/core/validation";
+import { applyBrandingUpdate } from "@/core/saas/branding";
 import { findTenantStrict, getEnvDatabaseConfig, readDbAsync, readTenantAuthView } from "@/lib/db";
 import {
   normalizePostgresUri,
@@ -106,6 +107,33 @@ export async function PUT(request: Request) {
             entityType: "PRAConfig",
             entityId: txDb.praConfig.posId || tenantId,
             summary: `Updated PRA e-IMS parameters (Cash GST: ${txDb.praConfig.cashTaxRate}%, Card GST: ${txDb.praConfig.cardTaxRate}%).`,
+          });
+          touchedSections.add("SETTINGS");
+          touchedSections.add("IMMUTABLE_AUDIT_LOGS");
+        }
+
+        if (body.branding && typeof body.branding === "object") {
+          const actor = await assertActorPermission(txDb, "settings:pra:manage");
+          resolvedActor = actor;
+          const update = body.branding as { displayName?: unknown; logoDataUrl?: unknown };
+          txDb.tenant = {
+            ...txDb.tenant,
+            branding: applyBrandingUpdate(txDb.tenant.branding, update),
+          };
+          const changed = [
+            update.displayName !== undefined ? "business name" : "",
+            update.logoDataUrl !== undefined ? (update.logoDataUrl ? "logo" : "logo removed") : "",
+          ].filter(Boolean);
+          appendAuditLog(txDb, {
+            tenantId,
+            actorId: actor.id,
+            actorName: actor.name,
+            actorRole: actor.role,
+            module: "SETTINGS",
+            action: "UPDATE",
+            entityType: "Branding",
+            entityId: tenantId,
+            summary: `Updated workspace branding (${changed.join(", ") || "no changes"}).`,
           });
           touchedSections.add("SETTINGS");
           touchedSections.add("IMMUTABLE_AUDIT_LOGS");

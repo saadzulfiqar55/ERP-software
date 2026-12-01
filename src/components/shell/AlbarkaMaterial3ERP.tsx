@@ -52,6 +52,7 @@ import {
   PartyAccount,
   PartyType,
   PaymentMethod,
+  KitchenStation,
   PRAConfig,
   Product,
   ProductVariant,
@@ -98,24 +99,23 @@ import type {
 import type { TenantSummary } from "@/lib/postgres";
 import DishVisual from "@/components/DishVisual";
 import { WorkspaceSplash } from "@/components/shell/WorkspaceSplash";
-import { StackLyraLogo } from "@/components/ui/StackLyraLogo";
+import { BrandMark } from "@/components/ui/BrandMark";
+import { BusinessBrandingCard } from "@/components/settings/BusinessBrandingCard";
 import {
   BulkImportDialog,
   type BulkImportResult,
 } from "@/components/inventory/BulkImportDialog";
 import { guessStation } from "@/modules/inventory/bulk-import";
+import { KITCHEN_STATION_OPTIONS, kitchenStationLabel } from "@/lib/kitchen-stations";
+import {
+  VariantsEditor,
+  validateVariants,
+  type VariantDraft,
+} from "@/components/inventory/VariantsEditor";
 import { GettingStarted } from "@/components/dashboard/GettingStarted";
 import { PurchasingView } from "@/components/purchasing/PurchasingView";
 import { SignedInDevices } from "@/components/shell/SignedInDevices";
 
-const KITCHEN_STATION_LABELS: Record<string, string> = {
-  KARAHI_HANDI: "Karahi & Handi",
-  BBQ_GRILL: "BBQ & Grill",
-  TANDOOR: "Tandoor",
-  RICE_PULAO: "Rice & Pulao",
-  SWEET_RETAIL: "Sweets / Retail",
-  BEVERAGES: "Beverages",
-};
 
 function formatPriceRange(variants: { price: number }[]): string {
   if (variants.length === 0) return "—";
@@ -227,6 +227,7 @@ export function AlbarkaMaterial3ERP({
     | "RESTAURANT_PROFILES"
     | "ERP_AUDIT_COMPLIANCE"
     | "APPEARANCE"
+    | "BUSINESS_PROFILE"
   >("SAAS_SUBSCRIPTION");
 
   // Persistent App Data State (hydrated from DB via /api/state)
@@ -349,7 +350,9 @@ export function AlbarkaMaterial3ERP({
   const [newProdCode, setNewProdCode] = useState<string>("");
   const [newProdCategory, setNewProdCategory] =
     useState<string>("Main Course");
-  const [newProdPrice, setNewProdPrice] = useState<string>("");
+  const [newProdVariants, setNewProdVariants] = useState<VariantDraft[]>([{ name: "Regular", price: "" }]);
+  /** "AUTO" = pick the kitchen section from the category. */
+  const [newProdStation, setNewProdStation] = useState<KitchenStation | "AUTO">("AUTO");
   const [newProdImageUrl, setNewProdImageUrl] = useState<string>("");
 
   // Material Stock CRUD Form State
@@ -1548,45 +1551,60 @@ export function AlbarkaMaterial3ERP({
     }
   }
 
+  /** Sizes from the form, keeping ids (and recorded costs) of sizes that already existed. */
+  function buildVariantsFromForm(existing?: Product): ProductVariant[] {
+    const stamp = Date.now();
+    return newProdVariants.map((row, i) => {
+      const price = Number(row.price);
+      const prior = row.id ? existing?.variants.find((v) => v.id === row.id) : undefined;
+      return {
+        ...(prior || {}),
+        id: row.id || `v-${stamp}-${i}`,
+        name: row.name.trim(),
+        price,
+        costPrice: prior?.costPrice || row.costPrice || Math.round(price * 0.6),
+        priceMinor: Math.round(price * 100),
+      };
+    });
+  }
+
+  function resetProductForm() {
+    setNewProdName("");
+    setNewProdCode("");
+    setNewProdVariants([{ name: "Regular", price: "" }]);
+    setNewProdStation("AUTO");
+    setNewProdImageUrl("");
+  }
+
   async function handleAddProduct(e: React.FormEvent) {
     e.preventDefault();
-    if (!newProdName.trim() || !newProdPrice) return;
+    if (!newProdName.trim()) {
+      notifySaved("Enter the item name.");
+      return;
+    }
+    const variantError = validateVariants(newProdVariants);
+    if (variantError) {
+      notifySaved(variantError);
+      return;
+    }
 
     if (editingProductId) {
       const existing = products.find((p) => p.id === editingProductId);
       if (!existing) return;
-      // The form only edits name, code, category, first-size price and photo. Everything else
-      // (segment, tax mode, stock on hand, other sizes, recorded costs) is kept as it was.
-      const priceChanged = Number(newProdPrice) !== existing.variants[0]?.price;
+      // Segment, tax mode and stock on hand are kept as they were.
       const updatedProduct: Product = {
         ...existing,
         code: newProdCode.trim() || existing.code,
         name: newProdName.trim(),
         category: newProdCategory,
         kitchenStation:
-          newProdCategory === existing.category
+          newProdStation !== "AUTO"
+            ? newProdStation
+            : newProdCategory === existing.category
             ? existing.kitchenStation
             : guessStation(newProdCategory, existing.segment),
         imageUrl: newProdImageUrl.trim() || undefined,
-        variants:
-          existing.variants.length > 0
-            ? existing.variants.map((v, idx) =>
-                idx === 0 && priceChanged
-                  ? {
-                      ...v,
-                      price: Number(newProdPrice),
-                      costPrice: v.costPrice || Math.round(Number(newProdPrice) * 0.6),
-                    }
-                  : v
-              )
-            : [
-                {
-                  id: `v-${Date.now()}`,
-                  name: "Full Portion",
-                  price: Number(newProdPrice),
-                  costPrice: Math.round(Number(newProdPrice) * 0.6),
-                },
-              ],
+        variants: buildVariantsFromForm(existing),
       };
 
       const prevProducts = products;
@@ -1615,29 +1633,20 @@ export function AlbarkaMaterial3ERP({
       nameUrdu: "",
       segment: "RESTAURANT",
       category: newProdCategory,
-      kitchenStation: guessStation(newProdCategory, "RESTAURANT"),
+      kitchenStation:
+        newProdStation !== "AUTO" ? newProdStation : guessStation(newProdCategory, "RESTAURANT"),
       taxMode: "EXCLUSIVE",
       stockQty: 0,
       unit: "Portion",
       imageUrl: newProdImageUrl.trim() || undefined,
-      variants: [
-        {
-          id: `v-${Date.now()}`,
-          name: "Full Portion",
-          price: Number(newProdPrice),
-          costPrice: Math.round(Number(newProdPrice) * 0.6),
-        },
-      ],
+      variants: buildVariantsFromForm(),
     };
 
     const prevProducts = products;
     const nextProducts = [newProduct, ...products];
     setProducts(nextProducts);
     saveWorkspaceCache({ products: nextProducts });
-    setNewProdName("");
-    setNewProdCode("");
-    setNewProdPrice("");
-    setNewProdImageUrl("");
+    resetProductForm();
     notifySaved(`Added "${newProduct.name}" to menu.`);
 
     const res = await sendFastStateMutation({ newProduct });
@@ -1670,16 +1679,18 @@ export function AlbarkaMaterial3ERP({
     setNewProdName(product.name);
     setNewProdCode(product.code);
     setNewProdCategory(product.category);
-    setNewProdPrice(String(product.variants[0]?.price || 0));
+    setNewProdVariants(
+      product.variants.length > 0
+        ? product.variants.map((v) => ({ id: v.id, name: v.name, price: String(v.price), costPrice: v.costPrice }))
+        : [{ name: "Regular", price: "" }]
+    );
+    setNewProdStation(product.kitchenStation || "AUTO");
     setNewProdImageUrl(product.imageUrl || "");
   }
 
   function cancelEditingProduct() {
     setEditingProductId(null);
-    setNewProdName("");
-    setNewProdCode("");
-    setNewProdPrice("");
-    setNewProdImageUrl("");
+    resetProductForm();
   }
 
   async function handleDeleteProduct(productId: string, productName: string) {
@@ -2103,6 +2114,12 @@ export function AlbarkaMaterial3ERP({
     document.body.removeChild(link);
   }
 
+  // Browser tab shows the business, not the product tagline.
+  const tabTitleName = tenant ? tenant.branding?.displayName || tenant.name : "";
+  useEffect(() => {
+    if (tabTitleName) document.title = `${tabTitleName} · StackLyra`;
+  }, [tabTitleName]);
+
   if (authChecking) {
     return <WorkspaceSplash />;
   }
@@ -2156,6 +2173,9 @@ export function AlbarkaMaterial3ERP({
     currentUser.role,
     "users:manage"
   );
+  /** The business's own name (owner-set), else the workspace name. */
+  const businessDisplayName =
+    tenant?.branding?.displayName || tenant?.name || ERP_BRAND_CONFIG.productName;
   const canManagePra = hasGranularPermission(
     currentUser.role,
     "settings:pra:manage"
@@ -2567,14 +2587,15 @@ export function AlbarkaMaterial3ERP({
         <div className="space-y-4 overflow-y-auto -mx-1.5 px-1.5 pb-2">
           {/* Brand Row */}
           <div className="flex items-center gap-3 px-2 py-2">
-            <StackLyraLogo size={40} className="shrink-0" />
+            <BrandMark logoUrl={tenant?.branding?.logoDataUrl} name={businessDisplayName} size={40} className="shrink-0" />
             <div className="hidden lg:block min-w-0">
-              <div className="font-medium text-base text-md-on-surface truncate leading-tight">
-                {ERP_BRAND_CONFIG.productName}
+              <div className="font-medium text-base text-md-on-surface truncate leading-tight" title={businessDisplayName}>
+                {businessDisplayName}
               </div>
               <div className="text-xs text-md-on-surface-variant truncate">
-                {tenant?.name || ERP_BRAND_CONFIG.workspaceSubtitle} ·{" "}
-                {ERP_VERSION_TAG}
+                {tenant?.branding?.logoDataUrl || tenant?.branding?.displayName
+                  ? `Powered by ${ERP_BRAND_CONFIG.productName}`
+                  : `${ERP_BRAND_CONFIG.productName} · ${ERP_VERSION_TAG}`}
               </div>
             </div>
           </div>
@@ -2743,9 +2764,9 @@ export function AlbarkaMaterial3ERP({
             <div className="space-y-4 overflow-y-auto -mx-1.5 px-1.5 pb-2">
               <div className="flex items-center justify-between px-2">
                 <div className="flex items-center gap-3">
-                  <StackLyraLogo size={40} className="shrink-0" />
-                  <span className="font-medium text-base">
-                    {ERP_BRAND_CONFIG.productName}
+                  <BrandMark logoUrl={tenant?.branding?.logoDataUrl} name={businessDisplayName} size={40} className="shrink-0" />
+                  <span className="font-medium text-base truncate">
+                    {businessDisplayName}
                   </span>
                 </div>
                 <Button
@@ -2948,6 +2969,21 @@ export function AlbarkaMaterial3ERP({
                           setImportKind("products");
                         },
                       },
+                      ...(canManagePra
+                        ? [
+                            {
+                              id: "branding",
+                              title: "Add your logo",
+                              description: "Your logo and business name appear at the top of the app and on receipts.",
+                              done: Boolean(tenant?.branding?.logoDataUrl),
+                              actionLabel: "Add logo",
+                              onAction: () => {
+                                setActiveNav("settings");
+                                setSettingsSubTab("BUSINESS_PROFILE");
+                              },
+                            },
+                          ]
+                        : []),
                       {
                         id: "tax",
                         title: "Check your tax rates",
@@ -2977,7 +3013,7 @@ export function AlbarkaMaterial3ERP({
                       {
                         id: "staff",
                         title: "Invite your staff",
-                        description: "Give cashiers a PIN so every sale is tracked to a person.",
+                        description: "Give each person their own username and password so every sale is tracked to them.",
                         done: users.length > 1,
                         actionLabel: "Add staff",
                         onAction: () => setActiveNav("hr"),
@@ -3120,7 +3156,8 @@ export function AlbarkaMaterial3ERP({
                         >
                           <div
                             onClick={() => {
-                              if (product.variants.length > 0) {
+                              // With several sizes, the cashier picks one from the buttons below.
+                              if (product.variants.length === 1) {
                                 addToCart(product, product.variants[0]);
                               }
                             }}
@@ -3649,8 +3686,8 @@ export function AlbarkaMaterial3ERP({
                       <div className="flex items-center justify-between">
                         <h2 className="text-base font-semibold text-md-on-surface">
                           {editingProductId
-                            ? `Edit dish (#${newProdCode})`
-                            : "New menu dish"}
+                            ? `Edit item (#${newProdCode})`
+                            : "New menu item"}
                         </h2>
                         {editingProductId && (
                           <Button
@@ -3665,36 +3702,41 @@ export function AlbarkaMaterial3ERP({
 
                       <form onSubmit={handleAddProduct} className="space-y-4">
                         <OutlinedTextField
-                          label="Dish name"
+                          label="Item name"
                           required
-                          placeholder="e.g. Chicken Karahi"
+                          placeholder="e.g. Chicken Biryani"
                           value={newProdName}
                           onChange={setNewProdName}
                         />
 
-                        <OutlinedTextField
-                          label="Category"
-                          placeholder="e.g. Karahi & Handi, BBQ, Drinks"
-                          value={newProdCategory}
-                          onChange={setNewProdCategory}
-                        />
-
                         <div className="grid grid-cols-2 gap-3">
                           <OutlinedTextField
-                            label="SKU / Code"
+                            label="Category"
+                            placeholder="e.g. Mains, BBQ, Drinks"
+                            value={newProdCategory}
+                            onChange={setNewProdCategory}
+                          />
+                          <OutlinedTextField
+                            label="Code"
                             mono
-                            placeholder="101"
+                            placeholder="Auto"
                             value={newProdCode}
                             onChange={setNewProdCode}
                           />
-                          <OutlinedTextField
-                            label="Price (PKR)"
-                            type="number"
-                            required
-                            value={newProdPrice}
-                            onChange={setNewProdPrice}
-                          />
                         </div>
+
+                        <VariantsEditor rows={newProdVariants} onChange={setNewProdVariants} />
+
+                        <OutlinedTextField
+                          label="Kitchen section"
+                          value={newProdStation}
+                          onChange={(v) => setNewProdStation(v as KitchenStation | "AUTO")}
+                          options={[
+                            { value: "AUTO", label: `Automatic (${kitchenStationLabel(guessStation(newProdCategory, "RESTAURANT"))})` },
+                            ...KITCHEN_STATION_OPTIONS,
+                          ]}
+                          helperText="Which kitchen ticket the item prints on."
+                        />
 
                         <div className="p-3.5 rounded-xl bg-md-surface-container-low space-y-2.5">
                           <label className="text-xs font-medium text-md-on-surface-variant block">
@@ -3793,7 +3835,7 @@ export function AlbarkaMaterial3ERP({
                                 </td>
                                 <td className="py-3 px-3">
                                   <StatusChip
-                                    label={KITCHEN_STATION_LABELS[p.kitchenStation] || p.kitchenStation}
+                                    label={kitchenStationLabel(p.kitchenStation)}
                                     variant="primary"
                                   />
                                 </td>
@@ -4094,7 +4136,7 @@ export function AlbarkaMaterial3ERP({
           {/* =============================================================== */}
           {activeNav === "purchasing" && (
             <PurchasingView
-              businessName={tenant?.name || praConfig.restaurantName || "Our business"}
+              businessName={tenant?.branding?.displayName || tenant?.name || praConfig.restaurantName || "Our business"}
               newOrderSignal={newPurchaseOrderSignal}
               onShowSnackbar={notifySaved}
               onStockChanged={() => void fetchScopedState()}
@@ -4648,12 +4690,17 @@ export function AlbarkaMaterial3ERP({
                   [
                     {
                       id: "SAAS_SUBSCRIPTION",
-                      label: "SaaS Plan & Billing",
+                      label: "Plan & billing",
                       visible: true,
                     },
                     {
                       id: "PRA_INTEGRATION",
-                      label: "PRA e-IMS",
+                      label: "PRA tax integration",
+                      visible: canManagePra,
+                    },
+                    {
+                      id: "BUSINESS_PROFILE",
+                      label: "Business name & logo",
                       visible: canManagePra,
                     },
                     {
@@ -4663,8 +4710,8 @@ export function AlbarkaMaterial3ERP({
                     },
                     {
                       id: "MONGODB_DATABASE",
-                      label: "PostgreSQL & Drizzle",
-                      visible: canManagePra,
+                      label: "Database",
+                      visible: false,
                     },
                     {
                       id: "RESTAURANT_PROFILES",
@@ -4678,7 +4725,7 @@ export function AlbarkaMaterial3ERP({
                     },
                     {
                       id: "SESSION_JWT_MANAGER",
-                      label: "JWT session",
+                      label: "Signed-in devices",
                       visible: true,
                     },
                     {
@@ -4964,7 +5011,7 @@ export function AlbarkaMaterial3ERP({
                     </div>
                     <div className="flex gap-2">
                       <Button variant="tonal" onClick={handleRefreshSession}>
-                        Extend JWT (+12h)
+                        Stay signed in longer
                       </Button>
                       <Button variant="filled" onClick={handleLogoutSession}>
                         Sign out
@@ -5067,6 +5114,14 @@ export function AlbarkaMaterial3ERP({
                   {renderLoadMore("audit", immutableAuditLogs.length, totalAuditCount)}
                 </Card>
               )}
+              {settingsSubTab === "BUSINESS_PROFILE" && canManagePra && (
+                <BusinessBrandingCard
+                  tenant={tenant}
+                  onSaved={(t) => setTenant(t)}
+                  notify={notifySaved}
+                />
+              )}
+
               {settingsSubTab === "APPEARANCE" && (
                 <Card className="space-y-6">
                   <div className="flex flex-wrap items-center justify-between gap-4">
@@ -5216,6 +5271,8 @@ export function AlbarkaMaterial3ERP({
       <ReceiptModal
         order={activeReceiptOrder}
         praConfig={praConfig}
+        logoUrl={tenant?.branding?.logoDataUrl}
+        businessName={tenant?.branding?.displayName}
         onClose={() => setActiveReceiptOrder(null)}
       />
     </div>

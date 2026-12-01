@@ -5,7 +5,44 @@ import {
   assertTenantWriteActive,
 } from "@/core/saas/entitlements";
 import { DatabaseSchema } from "@/lib/db";
-import { CartItem, Product, UserProfile } from "@/lib/types";
+import { CartItem, Product, ProductVariant, UserProfile } from "@/lib/types";
+
+const MAX_PRODUCT_VARIANTS = 12;
+
+/**
+ * Checks a menu item's sizes (Full/Half, Plate/Half plate, 1 KG/½ KG…): at least one, each
+ * with a unique name and a positive price. Returns cleaned copies; throws a readable error.
+ */
+export function normalizeProductVariants(variants: unknown): ProductVariant[] {
+  if (!Array.isArray(variants) || variants.length === 0) {
+    throw new Error("Validation Error: add at least one size with a price.");
+  }
+  if (variants.length > MAX_PRODUCT_VARIANTS) {
+    throw new Error(`Validation Error: an item can have at most ${MAX_PRODUCT_VARIANTS} sizes.`);
+  }
+  const seen = new Set<string>();
+  return variants.map((raw, i) => {
+    const v = (raw || {}) as Partial<ProductVariant>;
+    const name = String(v.name ?? "").replace(/\s+/g, " ").trim().slice(0, 40);
+    if (!name) throw new Error("Validation Error: every size needs a name.");
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new Error(`Validation Error: size "${name}" is listed twice.`);
+    seen.add(key);
+    const price = Number(v.price);
+    if (!Number.isFinite(price) || price < 0 || price > 100_000_000) {
+      throw new Error(`Validation Error: enter a valid price for "${name}".`);
+    }
+    const cost = Number(v.costPrice);
+    return {
+      ...v,
+      id: String(v.id || `v-${Date.now()}-${i}`),
+      name,
+      price,
+      costPrice: Number.isFinite(cost) && cost >= 0 ? cost : 0,
+      priceMinor: Math.round(price * 100),
+    };
+  });
+}
 
 export class InsufficientStockError extends Error {
   constructor(productName: string, available: number, requested: number) {
@@ -102,8 +139,12 @@ export const InventoryService = {
       assertTenantProductQuota(txDb.tenant, activeCount);
     }
 
+    if (!String(product.name || "").trim()) {
+      throw new Error("Validation Error: the item needs a name.");
+    }
     const enriched: Product = {
       ...product,
+      variants: normalizeProductVariants(product.variants),
       tenantId,
       branchId: actor.branchId || DEFAULT_BRANCH_ID,
       isArchived: false,

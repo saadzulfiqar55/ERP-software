@@ -522,6 +522,8 @@ const SCHEMA_DDL = [
     auth_method TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS ix_sl_tenant_sessions_user ON stacklyra_tenant_sessions (tenant_id, user_id, expires_at)`,
+  // ---- v7: workspace branding (logo + display name) ------------------------------------
+  `ALTER TABLE stacklyra_tenants ADD COLUMN IF NOT EXISTS branding JSONB NOT NULL DEFAULT '{}'::jsonb`,
   // Row-level security on every table, with no policies: Supabase's API roles (anon,
   // authenticated) can never read these tables even if a grant is added later. The app
   // connects as the table owner, which RLS does not restrict.
@@ -553,7 +555,7 @@ const SCHEMA_DDL = [
  * Bump when SCHEMA_DDL changes. A cold start only reads this number (one query); the DDL,
  * one-time repairs and back-fills run once per version, not on every server instance.
  */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 async function readSchemaVersion(q: Queryable): Promise<number> {
   try {
@@ -902,6 +904,10 @@ function rowToTenant(row: postgres.Row): TenantOrganization {
     status: row.status,
     planId: row.plan_id,
     subscription: decodeJson(row.subscription),
+    // Only full tenant loads (SELECT *) carry branding; registry lookups leave it out.
+    ...(row.branding !== undefined && row.branding !== null
+      ? { branding: decodeJson<TenantOrganization["branding"]>(row.branding) || {} }
+      : {}),
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -1089,11 +1095,11 @@ async function upsertTenantRow(tx: Queryable, state: DatabaseSchema, now: string
        id, slug, name, segment, invoice_prefix, owner_user_id, owner_email,
        status, plan_id, subscription, pra_config, restaurant_tables, servers,
        stock_monitor, waiting_tasks, session_audit_logs, idempotency_records,
-       created_at, updated_at
+       created_at, updated_at, branding
      ) VALUES (
        $1, $2, $3, $4, $5, $6, $7, $8, $9,
        $10::jsonb, $11::jsonb, $12::jsonb, $13::jsonb, $14::jsonb, $15::jsonb, $16::jsonb, $17::jsonb,
-       $18, $19
+       $18, $19, COALESCE($20::jsonb, '{}'::jsonb)
      )
      ON CONFLICT (id) DO UPDATE SET
        slug = EXCLUDED.slug, name = EXCLUDED.name, segment = EXCLUDED.segment,
@@ -1104,7 +1110,9 @@ async function upsertTenantRow(tx: Queryable, state: DatabaseSchema, now: string
        stock_monitor = EXCLUDED.stock_monitor, waiting_tasks = EXCLUDED.waiting_tasks,
        session_audit_logs = EXCLUDED.session_audit_logs,
        idempotency_records = EXCLUDED.idempotency_records,
-       updated_at = EXCLUDED.updated_at`,
+       updated_at = EXCLUDED.updated_at,
+       -- A tenant read without branding (registry lookup) must not wipe the saved logo.
+       branding = CASE WHEN $20::jsonb IS NULL THEN stacklyra_tenants.branding ELSE EXCLUDED.branding END`,
     [
       t.id,
       t.slug,
@@ -1125,6 +1133,7 @@ async function upsertTenantRow(tx: Queryable, state: DatabaseSchema, now: string
       jsonParam([]), // idempotency_records: moved to stacklyra_idempotency
       t.createdAt || now,
       now,
+      t.branding === undefined ? null : jsonParam(t.branding),
     ]
   );
 }
