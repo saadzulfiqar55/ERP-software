@@ -18,7 +18,7 @@ export interface ReleaseNoteItem {
 /** Single source of truth derived from package.json ("0.5.0" pre-production baseline). */
 export const ERP_VERSION = packageJson.version;
 export const ERP_VERSION_TAG = `v${ERP_VERSION}`;
-export const ERP_RELEASE_STAGE = "Pre-Production Beta";
+export const ERP_RELEASE_STAGE = "Release Candidate";
 
 export const ERP_AUTHOR = {
   name: "Saad",
@@ -66,8 +66,20 @@ export const ERP_VERSION_POLICY = {
 
 export const ERP_RELEASES: ReleaseNoteItem[] = [
   {
-    version: "v0.7.0",
+    version: "v0.9.0",
     stage: ERP_RELEASE_STAGE,
+    summary:
+      "Production-hardening Release Candidate: full security audit remediation, exact minor-unit accounting & GL persistence, real scannable PRA QR/compliance, batched PostgreSQL persistence, and CI regression tests.",
+    highlights: [
+      "Hardened tenant & platform security: stripped raw actor hash leaks, write-only PRA API tokens with logout cache wipe, CSRF/Origin enforcement, global CSP/HSTS via Next.js 16 proxy.ts, and webhook replay deduplication",
+      "Fixed financial & POS integrity: exact paisa/cent minor-unit arithmetic & reversals, authoritative catalog pricing, credit limit & tender validation, persisted POS double-entry + COGS journals, and append-only order triggers",
+      "Upgraded PRA, Dashboard & ERP workflows: real ISO/IEC 18004 receipt QR codes, dark-mode thermal print fix, SQL date-windowed Dashboard ranges, per-variant stock/WAC, shift Z-Report closing, and real invoice CSV export",
+      "Scaled persistence & operations: 100-row batched PostgreSQL upserts, unique/lookup indexes, /api/health endpoint, and 44-assertion automated regression suite (npm test)",
+    ],
+  },
+  {
+    version: "v0.7.0",
+    stage: "Pre-Production Beta",
     summary:
       "Multi-Tenant SaaS & Supabase PostgreSQL + Drizzle ORM milestone: organization onboarding, tenant-isolated JWT sessions, plan entitlements, and billing webhooks for erp.stacklyra.com.",
     highlights: [
