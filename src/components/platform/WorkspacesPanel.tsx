@@ -338,7 +338,10 @@ export function WorkspacesPanel({
       {/* ---- New workspace ---- */}
       <Dialog
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={() => {
+          setCreateOpen(false);
+          setCreated(null);
+        }}
         dismissible={!busy}
         size="lg"
         icon={<Building2 className="w-5 h-5" />}
@@ -354,11 +357,25 @@ export function WorkspacesPanel({
               <Button variant="text" onClick={() => setCreated(null)}>
                 Create another
               </Button>
-              <Button onClick={() => setCreateOpen(false)}>Done</Button>
+              <Button
+                onClick={() => {
+                  setCreateOpen(false);
+                  setCreated(null);
+                }}
+              >
+                Done
+              </Button>
             </>
           ) : (
             <>
-              <Button variant="text" onClick={() => setCreateOpen(false)} disabled={busy}>
+              <Button
+                variant="text"
+                onClick={() => {
+                  setCreateOpen(false);
+                  setCreated(null);
+                }}
+                disabled={busy}
+              >
                 Cancel
               </Button>
               <Button type="submit" form="create-workspace-form" disabled={busy || slugState === "taken"}>

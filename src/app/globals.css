@@ -309,22 +309,29 @@
   background: var(--md-outline);
 }
 
-/* 80mm Thermal Receipt Print Styles */
+/* 80mm Thermal Receipt Print Styles (force high-contrast black ink on white paper in all themes) */
 @media print {
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
   body * {
     visibility: hidden;
   }
   #printable-receipt,
   #printable-receipt * {
     visibility: visible;
+    color: #000000 !important;
+    background: transparent !important;
+    border-color: #000000 !important;
   }
   #printable-receipt {
     position: absolute;
     left: 0;
     top: 0;
     width: 80mm;
-    background: var(--md-surface-container-lowest) !important;
-    color: var(--md-on-surface) !important;
+    background: #ffffff !important;
+    color: #000000 !important;
     padding: 4mm;
     font-family: var(--font-mono);
     box-shadow: none !important;

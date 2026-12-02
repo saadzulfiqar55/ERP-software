@@ -109,9 +109,11 @@ function collectSources() {
 const sql = postgres(uri, {
   prepare: false,
   max: 2,
-  ssl: /@(localhost|127\.0\.0\.1)[:/]/.test(uri) ? false : "require",
+  ssl: /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(uri) ? false : "require",
   onnotice: () => {},
 });
+
+const asJsonb = (val) => JSON.stringify(val);
 
 async function importTenant(tx, { tenantId, snapshot }) {
   const report = { inserted: 0, updated: 0, skipped: 0 };
@@ -127,23 +129,23 @@ async function importTenant(tx, { tenantId, snapshot }) {
       await tx.unsafe(
         `INSERT INTO stacklyra_tenants (id, slug, name, segment, invoice_prefix, owner_user_id, owner_email,
            status, plan_id, subscription, pra_config, restaurant_tables, servers, stock_monitor,
-           waiting_tasks, session_audit_logs, idempotency_records, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17::jsonb,$18,$19)`,
+           waiting_tasks, branding, session_audit_logs, idempotency_records, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$19,$20)`,
         [t.id, t.slug, t.name, t.segment || "HYBRID", t.invoicePrefix || "SL", t.ownerUserId, t.ownerEmail,
-         t.status || "TRIALING", t.planId || "growth", t.subscription,
-         snapshot.praConfig || {}, snapshot.restaurantTables || [],
-         snapshot.servers || [], snapshot.stockMonitor || [],
-         snapshot.waitingTasks || [], [], [], t.createdAt || now, now]
+         t.status || "TRIALING", t.planId || "growth", asJsonb(t.subscription),
+         asJsonb(snapshot.praConfig || {}), asJsonb(snapshot.restaurantTables || []),
+         asJsonb(snapshot.servers || []), asJsonb(snapshot.stockMonitor || []),
+         asJsonb(snapshot.waitingTasks || []), asJsonb(t.branding || {}), "[]", "[]", t.createdAt || now, now]
       );
     }
     report.inserted += 1;
   } else if (OVERWRITE && APPLY) {
     await tx.unsafe(
       `UPDATE stacklyra_tenants SET pra_config = $2::jsonb, restaurant_tables = $3::jsonb, servers = $4::jsonb,
-         stock_monitor = $5::jsonb, waiting_tasks = $6::jsonb, updated_at = $7 WHERE id = $1`,
-      [tenantId, snapshot.praConfig || {}, snapshot.restaurantTables || [],
-       snapshot.servers || [], snapshot.stockMonitor || [],
-       snapshot.waitingTasks || [], now]
+         stock_monitor = $5::jsonb, waiting_tasks = $6::jsonb, branding = $7::jsonb, updated_at = $8 WHERE id = $1`,
+      [tenantId, asJsonb(snapshot.praConfig || {}), asJsonb(snapshot.restaurantTables || []),
+       asJsonb(snapshot.servers || []), asJsonb(snapshot.stockMonitor || []),
+       asJsonb(snapshot.waitingTasks || []), asJsonb(snapshot.tenant?.branding || {}), now]
     );
   }
 

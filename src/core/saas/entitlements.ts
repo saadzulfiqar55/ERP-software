@@ -124,7 +124,7 @@ export function assertTenantWriteActive(tenant: TenantOrganization): void {
       403
     );
   }
-  if (tenant.status === "SUSPENDED" || tenant.subscription.status === "SUSPENDED") {
+  if (tenant.status === "SUSPENDED" || tenant.subscription?.status === "SUSPENDED") {
     throw new SaaSEntitlementError(
       `Subscription Suspended: Workspace "${tenant.name}" is currently in read-only mode. Renew your StackLyra ERP plan to resume creating transactions.`,
       "SUBSCRIPTION_SUSPENDED",
@@ -137,10 +137,10 @@ export function hasTenantFeature(
   tenant: TenantOrganization,
   feature: SaaSFeatureKey
 ): boolean {
-  const features =
-    tenant.subscription?.features ||
-    SAAS_PLANS[tenant.planId]?.features ||
-    SAAS_PLANS.growth.features;
+  const plan = SAAS_PLANS[tenant.planId];
+  // Fail closed when planId is unknown.
+  if (!plan) return false;
+  const features = tenant.subscription?.features ?? plan.features;
   return features.includes(feature);
 }
 

@@ -102,12 +102,16 @@ function getPool(): Sql {
   const uri = getDatabaseUri();
   const existing = globalThis.__stacklyraPgPool;
   if (existing && existing.uri === uri) return existing.sql;
+  if (existing) {
+    void existing.sql.end({ timeout: 2 }).catch(() => undefined);
+  }
 
   const isLocal = /@(localhost|127\.0\.0\.1|\[::1\])[:/]/.test(uri);
   // `prepare: false` is required for the Supabase PgBouncer transaction pooler (port 6543).
   const sql = postgres(uri, {
     prepare: false,
-    max: 10,
+    // Pool size >= 16 so a single GET /api/state (14 parallel reads) does not saturate all slots.
+    max: 20,
     // One query in flight per connection. Supabase's pooler in transaction mode (port 6543)
     // never answers queries pipelined onto one client connection outside a transaction, so
     // stacked queries hung until the function timed out. With this the driver waits for a free
@@ -549,13 +553,35 @@ const SCHEMA_DDL = [
      credit_minor = COALESCE((payload->>'creditMinor')::numeric, round(COALESCE((payload->>'credit')::numeric, 0) * 100))::bigint,
      voucher_no = COALESCE(payload->>'voucherNo', '')
    WHERE debit_minor IS NULL`,
+  // ---- v8: append-only protection on fiscalized POS orders --------------------------------
+  `CREATE OR REPLACE FUNCTION stacklyra_orders_append_only() RETURNS trigger AS $fn$
+   BEGIN
+     IF TG_OP = 'DELETE' AND current_setting('stacklyra.erase_tenant', true) = OLD.tenant_id THEN
+       RETURN OLD;
+     END IF;
+     IF TG_OP = 'UPDATE' AND jsonb_typeof(OLD.payload) = 'string' THEN
+       RETURN NEW;
+     END IF;
+     RAISE EXCEPTION 'Fiscalized POS orders are append-only (attempted %).', TG_OP
+       USING ERRCODE = 'SL001';
+   END
+   $fn$ LANGUAGE plpgsql`,
+  `CREATE OR REPLACE TRIGGER trg_sl_orders_append_only
+     BEFORE UPDATE OR DELETE ON stacklyra_orders
+     FOR EACH ROW EXECUTE FUNCTION stacklyra_orders_append_only()`,
+  // ---- v9: missing lookup & uniqueness indexes for scale and integrity --------------------
+  `CREATE UNIQUE INDEX IF NOT EXISTS ux_sl_orders_tenant_invoice
+     ON stacklyra_orders (tenant_id, invoice_number) WHERE invoice_number <> ''`,
+  `CREATE INDEX IF NOT EXISTS ix_sl_tenants_lower_slug ON stacklyra_tenants (lower(slug))`,
+  `CREATE INDEX IF NOT EXISTS ix_sl_invoices_tenant_status ON stacklyra_invoices (tenant_id, status)`,
+  `CREATE INDEX IF NOT EXISTS ix_sl_products_tenant_code ON stacklyra_products (tenant_id, code)`,
 ];
 
 /**
  * Bump when SCHEMA_DDL changes. A cold start only reads this number (one query); the DDL,
  * one-time repairs and back-fills run once per version, not on every server instance.
  */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 9;
 
 async function readSchemaVersion(q: Queryable): Promise<number> {
   try {
@@ -1138,33 +1164,53 @@ async function upsertTenantRow(tx: Queryable, state: DatabaseSchema, now: string
   );
 }
 
-async function upsertDoc(
+const UPSERT_BATCH_SIZE = 100;
+
+async function upsertDocsBatch(
   tx: Queryable,
   spec: CollectionSpec,
   tenantId: string,
-  doc: Doc,
+  docs: Doc[],
   now: string
 ) {
+  if (docs.length === 0) return;
   const names = ["tenant_id", spec.idColumn, ...spec.columns.map((c) => c.name)];
-  const values: unknown[] = [tenantId, spec.idOf(doc), ...spec.columns.map((c) => c.value(doc, now))];
   const casts = ["text", "text", ...spec.columns.map((c) => c.cast)];
   if (spec.hasPayload) {
     names.push("payload");
-    values.push(jsonParam({ ...doc, tenantId }));
     casts.push("jsonb");
   }
-  const placeholders = values.map((_v, i) => `$${i + 1}::${casts[i]}`);
   const updates = names
     .slice(2)
     .map((n) => `${n} = EXCLUDED.${n}`)
     .join(", ");
-  await run(
-    tx,
-    `INSERT INTO ${spec.table} (${names.join(", ")})
-     VALUES (${placeholders.join(", ")})
-     ON CONFLICT (tenant_id, ${spec.idColumn}) DO ${updates ? `UPDATE SET ${updates}` : "NOTHING"}`,
-    values
-  );
+
+  for (let offset = 0; offset < docs.length; offset += UPSERT_BATCH_SIZE) {
+    const chunk = docs.slice(offset, offset + UPSERT_BATCH_SIZE);
+    const values: unknown[] = [];
+    const tuples: string[] = [];
+    let paramIdx = 1;
+    for (const doc of chunk) {
+      const rowValues: unknown[] = [
+        tenantId,
+        spec.idOf(doc),
+        ...spec.columns.map((c) => c.value(doc, now)),
+      ];
+      if (spec.hasPayload) {
+        rowValues.push(jsonParam({ ...doc, tenantId }));
+      }
+      const placeholders = rowValues.map((_v, i) => `$${paramIdx++}::${casts[i]}`);
+      tuples.push(`(${placeholders.join(", ")})`);
+      values.push(...rowValues);
+    }
+    await run(
+      tx,
+      `INSERT INTO ${spec.table} (${names.join(", ")})
+       VALUES ${tuples.join(", ")}
+       ON CONFLICT (tenant_id, ${spec.idColumn}) DO ${updates ? `UPDATE SET ${updates}` : "NOTHING"}`,
+      values
+    );
+  }
 }
 
 /**
@@ -1180,12 +1226,8 @@ export async function saveTenantDiff(
   const now = new Date().toISOString();
   const stats: TenantWriteStats = { upserted: 0, deleted: 0, tenantRowWritten: false };
 
-  // Writes are collected and sent together (pipelined on the transaction's connection):
-  // one round trip for the whole save instead of one per row.
-  const writes: Array<Promise<unknown>> = [];
-
   if (!before || tenantRowSignature(before) !== tenantRowSignature(after)) {
-    writes.push(upsertTenantRow(tx, after, now));
+    await upsertTenantRow(tx, after, now);
     stats.tenantRowWritten = true;
   }
 
@@ -1197,6 +1239,7 @@ export async function saveTenantDiff(
     for (const d of beforeDocs) beforeById.set(spec.idOf(d), JSON.stringify(d));
 
     const seen = new Set<string>();
+    const changedDocs: Doc[] = [];
     for (const doc of afterDocs) {
       const id = spec.idOf(doc);
       if (!id) {
@@ -1207,25 +1250,28 @@ export async function saveTenantDiff(
       }
       seen.add(id);
       if (beforeById.get(id) !== JSON.stringify(doc)) {
-        writes.push(upsertDoc(tx, spec, tenantId, doc, now));
+        changedDocs.push(doc);
         stats.upserted += 1;
       }
+    }
+
+    if (changedDocs.length > 0) {
+      await upsertDocsBatch(tx, spec, tenantId, changedDocs, now);
     }
 
     if (!spec.journal) {
       const removed = Array.from(beforeById.keys()).filter((id) => !seen.has(id));
       if (removed.length > 0) {
-        writes.push(run(
+        await run(
           tx,
           `DELETE FROM ${spec.table} WHERE tenant_id = $1 AND ${spec.idColumn} = ANY($2::text[])`,
           [tenantId, removed]
-        ));
+        );
         stats.deleted += removed.length;
       }
     }
   }
 
-  await Promise.all(writes);
   return stats;
 }
 
@@ -1271,12 +1317,14 @@ export async function storeIdempotencyRecord(
     // Wrapped so a null/primitive body still fits the NOT NULL jsonb column.
     [tenantId, scope, key, responseStatus, jsonParam({ body: responseBody ?? null })]
   );
-  // Opportunistic pruning keeps the table bounded without a scheduler.
+  // Opportunistic tenant-scoped pruning keeps the table bounded without cross-tenant lock contention.
   if (Math.random() < 0.01) {
     await run(
       q,
-      `DELETE FROM stacklyra_idempotency WHERE created_at < now() - ($1::text || ' days')::interval`,
-      [String(IDEMPOTENCY_RETENTION_DAYS)]
+      `DELETE FROM stacklyra_idempotency
+        WHERE tenant_id = $1
+          AND created_at < now() - ($2::text || ' days')::interval`,
+      [tenantId, String(IDEMPOTENCY_RETENTION_DAYS)]
     );
   }
 }
@@ -1384,6 +1432,13 @@ export interface TenantSummary {
     taxMinor: number;
     /** Order revenue per month of `year` in time zone `timeZone`, Jan..Dec. */
     monthlyRevenueMinor: number[];
+    /** Real SQL-computed counts and revenue for dashboard date windows. */
+    ranges?: {
+      today: { count: number; revenueMinor: number };
+      week: { count: number; revenueMinor: number };
+      month: { count: number; revenueMinor: number };
+      quarter: { count: number; revenueMinor: number };
+    };
   };
   ledgerCount: number;
   auditCount: number;
@@ -1396,31 +1451,41 @@ export async function getTenantSummary(
   tenantId: string,
   opts: { year: number; timeZone: string }
 ): Promise<TenantSummary> {
-  const [totals] = await run(
-    q,
-    `SELECT count(*)::bigint AS n,
-            COALESCE(sum(grand_total_minor), 0)::bigint AS revenue,
-            COALESCE(sum(tax_minor), 0)::bigint AS tax
-       FROM stacklyra_orders WHERE tenant_id = $1`,
-    [tenantId]
-  );
-  const monthly = await run(
-    q,
-    `SELECT extract(month FROM (created_at::timestamptz AT TIME ZONE $2))::int AS m,
-            COALESCE(sum(grand_total_minor), 0)::bigint AS revenue
-       FROM stacklyra_orders
-      WHERE tenant_id = $1
-        AND created_at <> ''
-        AND extract(year FROM (created_at::timestamptz AT TIME ZONE $2))::int = $3
-      GROUP BY 1`,
-    [tenantId, opts.timeZone, opts.year]
-  );
-  const [counts] = await run(
-    q,
-    `SELECT (SELECT count(*) FROM stacklyra_ledger_entries WHERE tenant_id = $1)::bigint AS ledger,
-            (SELECT count(*) FROM stacklyra_immutable_audit_logs WHERE tenant_id = $1)::bigint AS audit`,
-    [tenantId]
-  );
+  const [[totals], monthly, [counts]] = await Promise.all([
+    run(
+      q,
+      `SELECT count(*)::bigint AS n,
+              COALESCE(sum(grand_total_minor), 0)::bigint AS revenue,
+              COALESCE(sum(tax_minor), 0)::bigint AS tax,
+              count(*) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('day', now() AT TIME ZONE $2))::bigint AS today_n,
+              COALESCE(sum(grand_total_minor) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('day', now() AT TIME ZONE $2)), 0)::bigint AS today_rev,
+              count(*) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('day', now() AT TIME ZONE $2) - interval '6 days')::bigint AS week_n,
+              COALESCE(sum(grand_total_minor) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('day', now() AT TIME ZONE $2) - interval '6 days'), 0)::bigint AS week_rev,
+              count(*) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('month', now() AT TIME ZONE $2))::bigint AS month_n,
+              COALESCE(sum(grand_total_minor) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('month', now() AT TIME ZONE $2)), 0)::bigint AS month_rev,
+              count(*) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('quarter', now() AT TIME ZONE $2))::bigint AS quarter_n,
+              COALESCE(sum(grand_total_minor) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('quarter', now() AT TIME ZONE $2)), 0)::bigint AS quarter_rev
+         FROM stacklyra_orders WHERE tenant_id = $1`,
+      [tenantId, opts.timeZone]
+    ),
+    run(
+      q,
+      `SELECT extract(month FROM (created_at::timestamptz AT TIME ZONE $2))::int AS m,
+              COALESCE(sum(grand_total_minor), 0)::bigint AS revenue
+         FROM stacklyra_orders
+        WHERE tenant_id = $1
+          AND created_at <> ''
+          AND extract(year FROM (created_at::timestamptz AT TIME ZONE $2))::int = $3
+        GROUP BY 1`,
+      [tenantId, opts.timeZone, opts.year]
+    ),
+    run(
+      q,
+      `SELECT (SELECT count(*) FROM stacklyra_ledger_entries WHERE tenant_id = $1)::bigint AS ledger,
+              (SELECT count(*) FROM stacklyra_immutable_audit_logs WHERE tenant_id = $1)::bigint AS audit`,
+      [tenantId]
+    ),
+  ]);
   const buckets = new Array<number>(12).fill(0);
   for (const row of monthly) {
     const m = Number(row.m);
@@ -1432,6 +1497,12 @@ export async function getTenantSummary(
       revenueMinor: Number(totals.revenue),
       taxMinor: Number(totals.tax),
       monthlyRevenueMinor: buckets,
+      ranges: {
+        today: { count: Number(totals.today_n), revenueMinor: Number(totals.today_rev) },
+        week: { count: Number(totals.week_n), revenueMinor: Number(totals.week_rev) },
+        month: { count: Number(totals.month_n), revenueMinor: Number(totals.month_rev) },
+        quarter: { count: Number(totals.quarter_n), revenueMinor: Number(totals.quarter_rev) },
+      },
     },
     ledgerCount: Number(counts.ledger),
     auditCount: Number(counts.audit),

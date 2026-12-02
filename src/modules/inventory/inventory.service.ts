@@ -53,6 +53,31 @@ export class InsufficientStockError extends Error {
   }
 }
 
+const MAX_PRODUCT_IMAGE_DATA_URL_LENGTH = 320_000;
+const SAFE_RASTER_DATA_URL = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+
+/**
+ * Validates product image URLs (blocks SVG XSS, javascript:, http://, and oversized blobs).
+ */
+export function assertSafeProductImageUrl(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const val = String(raw).trim();
+  if (!val) return "";
+  if (val.startsWith("data:")) {
+    if (val.length > MAX_PRODUCT_IMAGE_DATA_URL_LENGTH) {
+      throw new Error("Product image is too large (max ~240 KB). Use a smaller PNG, JPG, or WebP.");
+    }
+    if (!SAFE_RASTER_DATA_URL.test(val)) {
+      throw new Error("Product images must be PNG, JPEG, or WebP (SVG data URLs are not allowed).");
+    }
+    return val;
+  }
+  if (val.length > 2048 || !/^https:\/\/[^\s]+$/i.test(val)) {
+    throw new Error("Product image URL must be a valid https:// link or PNG/JPG/WebP image.");
+  }
+  return val;
+}
+
 export const InventoryService = {
   /**
    * Returns active (non-archived) products scoped to the active tenant
@@ -71,25 +96,49 @@ export const InventoryService = {
   ): void {
     const tenantId = txDb.tenant.id;
     const qtyByProduct = new Map<string, number>();
+    const qtyByVariant = new Map<string, number>();
     for (const item of items) {
       qtyByProduct.set(
         item.productId,
         (qtyByProduct.get(item.productId) || 0) + item.quantity
       );
+      if (item.variantId) {
+        const vKey = `${item.productId}::${item.variantId}`;
+        qtyByVariant.set(vKey, (qtyByVariant.get(vKey) || 0) + item.quantity);
+      }
     }
 
     for (const [productId, requestedQty] of qtyByProduct.entries()) {
       const product = txDb.products.find(
         (p) => p.id === productId && !p.isArchived
       );
-      if (!product) continue;
+      if (!product) {
+        throw new Error(`Product "${productId}" was not found or has been archived.`);
+      }
 
-      if (product.segment === "RETAIL" && product.stockQty < requestedQty) {
-        throw new InsufficientStockError(
-          product.name,
-          product.stockQty,
-          requestedQty
-        );
+      if (product.segment === "RETAIL") {
+        if (product.stockQty < requestedQty) {
+          throw new InsufficientStockError(
+            product.name,
+            product.stockQty,
+            requestedQty
+          );
+        }
+        for (const variant of product.variants) {
+          const reqVarQty = qtyByVariant.get(`${product.id}::${variant.id}`) || 0;
+          if (
+            reqVarQty > 0 &&
+            typeof variant.stockQty === "number" &&
+            Number.isFinite(variant.stockQty) &&
+            variant.stockQty < reqVarQty
+          ) {
+            throw new InsufficientStockError(
+              `${product.name} (${variant.name})`,
+              variant.stockQty,
+              reqVarQty
+            );
+          }
+        }
       }
     }
 
@@ -97,6 +146,13 @@ export const InventoryService = {
       const requestedQty = qtyByProduct.get(product.id) || 0;
       if (requestedQty > 0 && product.segment === "RETAIL") {
         const nextStock = product.stockQty - requestedQty;
+        const nextVariants = product.variants.map((variant) => {
+          const reqVarQty = qtyByVariant.get(`${product.id}::${variant.id}`) || 0;
+          if (reqVarQty > 0 && typeof variant.stockQty === "number" && Number.isFinite(variant.stockQty)) {
+            return { ...variant, stockQty: Math.max(0, variant.stockQty - reqVarQty) };
+          }
+          return variant;
+        });
         appendAuditLog(txDb, {
           tenantId,
           actorId: actor.id,
@@ -112,6 +168,7 @@ export const InventoryService = {
           ...product,
           tenantId,
           stockQty: nextStock,
+          variants: nextVariants,
         };
       }
       return product;
@@ -142,12 +199,21 @@ export const InventoryService = {
     if (!String(product.name || "").trim()) {
       throw new Error("Validation Error: the item needs a name.");
     }
+    const safeImageUrl = assertSafeProductImageUrl(product.imageUrl);
+    const existing = isEdit
+      ? txDb.products.find((p) => p.id === product.id && p.tenantId === tenantId)
+      : undefined;
+    if (isEdit && !existing) {
+      throw new Error("Product not found in this workspace.");
+    }
     const enriched: Product = {
       ...product,
+      imageUrl: safeImageUrl !== undefined ? safeImageUrl : existing?.imageUrl,
       variants: normalizeProductVariants(product.variants),
       tenantId,
       branchId: actor.branchId || DEFAULT_BRANCH_ID,
-      isArchived: false,
+      // Editing a product cannot silently un-archive it or bypass catalog quotas
+      isArchived: isEdit ? Boolean(existing?.isArchived) : false,
     };
 
     if (isEdit) {

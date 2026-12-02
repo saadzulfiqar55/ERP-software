@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -36,11 +36,17 @@ import { formatIsoDate, formatMinorMoney } from "@/lib/format";
 interface DashboardViewProps {
   /** Newest orders only (for the "Recent sales" list). */
   orders: Order[];
-  /** All-time totals and this year's monthly revenue, computed by /api/summary. */
+  /** All-time totals, date-windowed totals, and this year's monthly revenue from /api/summary. */
   ordersSummary?: {
     count: number;
     revenueMinor: number;
     monthlyRevenueMinor: number[];
+    ranges?: {
+      today: { count: number; revenueMinor: number };
+      week: { count: number; revenueMinor: number };
+      month: { count: number; revenueMinor: number };
+      quarter: { count: number; revenueMinor: number };
+    };
   };
   erpInvoices: ERPInvoice[];
   parties: PartyAccount[];
@@ -76,6 +82,35 @@ export default function DashboardView({
   );
   const [hoveredMonth, setHoveredMonth] = useState<string | null>(null);
 
+  // Hydrate initial range from ?range= URL parameter
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const param = new URLSearchParams(window.location.search).get("range");
+    if (param === "today" || param === "week" || param === "month" || param === "quarter") {
+      setRange(param);
+    }
+  }, []);
+
+  const rangeStartMs = useMemo(() => {
+    const nowLocal = new Date();
+    const startOfToday = new Date(
+      nowLocal.getFullYear(),
+      nowLocal.getMonth(),
+      nowLocal.getDate()
+    );
+    if (range === "today") return startOfToday.getTime();
+    if (range === "week") {
+      const d = new Date(startOfToday);
+      d.setDate(d.getDate() - 6);
+      return d.getTime();
+    }
+    if (range === "month") {
+      return new Date(nowLocal.getFullYear(), nowLocal.getMonth(), 1).getTime();
+    }
+    const quarterStartMonth = Math.floor(nowLocal.getMonth() / 3) * 3;
+    return new Date(nowLocal.getFullYear(), quarterStartMonth, 1).getTime();
+  }, [range]);
+
   const pendingTasks = useMemo(
     () =>
       tasks.filter((t) => {
@@ -91,27 +126,36 @@ export default function DashboardView({
     [tasks, canViewLedger]
   );
 
-  const rangeMultiplier =
-    range === "today" ? 0.08 : range === "week" ? 0.28 : range === "quarter" ? 2.85 : 1;
+  // Real date-windowed POS order totals (SQL-backed via /api/summary when available, client fallback otherwise)
+  const rangedOrders = useMemo(() => {
+    const serverRange = ordersSummary?.ranges?.[range];
+    if (serverRange) return serverRange;
+    const filtered = orders.filter((o) => {
+      const ts = Date.parse(o.createdAt);
+      return !Number.isNaN(ts) && ts >= rangeStartMs;
+    });
+    return {
+      count: filtered.length,
+      revenueMinor: filtered.reduce(
+        (sum, o) => sum + Math.round(o.taxBreakdown.grandTotal * 100),
+        0
+      ),
+    };
+  }, [orders, ordersSummary, range, rangeStartMs]);
 
-  const liveOrdersRevenueMinor = useMemo(
-    () =>
-      ordersSummary
-        ? ordersSummary.revenueMinor
-        : orders.reduce((sum, o) => sum + Math.round(o.taxBreakdown.grandTotal * 100), 0),
-    [orders, ordersSummary]
-  );
-  const totalOrderCount = ordersSummary ? ordersSummary.count : orders.length;
+  const totalOrderCount = rangedOrders.count;
   const paidInvoicesRevenueMinor = useMemo(
     () =>
       erpInvoices
-        .filter((inv) => inv.status === "PAID")
+        .filter((inv) => {
+          if (inv.status !== "PAID" || inv.currency !== "PKR") return false;
+          const ts = Date.parse(inv.issuedDate);
+          return !Number.isNaN(ts) && ts >= rangeStartMs;
+        })
         .reduce((sum, inv) => sum + inv.amountMinor, 0),
-    [erpInvoices]
+    [erpInvoices, rangeStartMs]
   );
-  const revenueMinor = Math.round(
-    (liveOrdersRevenueMinor + paidInvoicesRevenueMinor) * rangeMultiplier
-  );
+  const revenueMinor = rangedOrders.revenueMinor + paidInvoicesRevenueMinor;
 
   const openInvoices = useMemo(
     () =>

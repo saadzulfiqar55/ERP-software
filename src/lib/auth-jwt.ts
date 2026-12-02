@@ -128,16 +128,32 @@ export function verifyJwt(token: string): JWTPayload | null {
       return null;
     }
 
+    const header = JSON.parse(base64UrlDecode(encodedHeader)) as { alg?: string; typ?: string };
+    if (header?.alg !== "HS256") {
+      return null;
+    }
+
     const payload = JSON.parse(base64UrlDecode(encodedPayload)) as JWTPayload;
     const now = Math.floor(Date.now() / 1000);
 
-    if (payload.exp < now) {
+    if (
+      typeof payload.exp !== "number" ||
+      !Number.isFinite(payload.exp) ||
+      payload.exp <= now
+    ) {
+      return null;
+    }
+
+    if (typeof payload.tid !== "string" || payload.tid.trim().length === 0) {
+      return null;
+    }
+    if (typeof payload.sub !== "string" || payload.sub.trim().length === 0) {
       return null;
     }
 
     return {
       ...payload,
-      tid: payload.tid || "ten-stacklyra",
+      tid: payload.tid.trim(),
     };
   } catch {
     return null;

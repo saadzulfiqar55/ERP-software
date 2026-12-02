@@ -22,6 +22,7 @@ export interface ParsedProductVariant {
   name: string;
   price: number;
   costPrice: number;
+  stockQty?: number;
 }
 
 export interface ParsedProductRow {
@@ -185,13 +186,19 @@ function mapHeaders(header: string[], spec: Record<string, string[]>) {
 // Value parsing
 // ---------------------------------------------------------------------------------------------
 
-/** Accepts "1,250", "PKR 1250", "Rs. 1,250.50"; returns null when blank, NaN when invalid. */
+const MAX_IMPORT_AMOUNT = 100_000_000;
+
+/** Accepts "1,250", "PKR 1250", "Rs. 1,250.50"; returns null when blank, NaN when invalid or non-finite. */
 function parseAmount(raw: string | undefined): number | null {
   const s = (raw ?? "").trim();
   if (!s) return null;
   const cleaned = s.replace(/^(pkr|rs\.?|₨)\s*/i, "").replace(/,/g, "").trim();
   if (!/^-?\d+(\.\d+)?$/.test(cleaned)) return Number.NaN;
-  return Number(cleaned);
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || Math.abs(num) > MAX_IMPORT_AMOUNT) {
+    return Number.NaN;
+  }
+  return num;
 }
 
 function parseSegment(raw: string): BusinessSegment | null {
@@ -341,9 +348,10 @@ export function parseProductImport(
     }
 
     const variant: ParsedProductVariant = {
-      name: get(row, "variant") || (segment === "RETAIL" ? "Standard" : "Full Portion"),
+      name: (get(row, "variant") || (segment === "RETAIL" ? "Standard" : "Full Portion")).slice(0, 40),
       price,
       costPrice: costRaw ?? Math.round(price * 0.6),
+      ...(stockRaw !== null ? { stockQty: stockRaw } : {}),
     };
     if (costRaw === null && index.costPrice !== undefined) {
       warnings.push({ line, message: "Cost is blank; estimated at 60% of price." });
@@ -352,6 +360,13 @@ export function parseProductImport(
     const key = (code || `name:${name}`).toLowerCase();
     const existing = byKey.get(key);
     if (existing) {
+      if (existing.variants.length >= 12) {
+        errors.push({
+          line,
+          message: `"${name}" exceeds the maximum of 12 variants per product.`,
+        });
+        continue;
+      }
       if (existing.variants.some((v) => v.name.toLowerCase() === variant.name.toLowerCase())) {
         errors.push({
           line,
@@ -367,16 +382,16 @@ export function parseProductImport(
     const parsed: ParsedProductRow = {
       line,
       code,
-      name,
-      nameUrdu: get(row, "nameUrdu"),
-      category,
+      name: name.slice(0, 120),
+      nameUrdu: get(row, "nameUrdu").slice(0, 120),
+      category: category.slice(0, 80),
       segment,
       kitchenStation: station,
       taxMode,
       stockQty: stockRaw,
-      unit: get(row, "unit") || (segment === "RETAIL" ? "pcs" : "Portion"),
-      barcode: get(row, "barcode"),
-      imageUrl: /^https:\/\//i.test(imageUrl) ? imageUrl : "",
+      unit: (get(row, "unit") || (segment === "RETAIL" ? "pcs" : "Portion")).slice(0, 30),
+      barcode: get(row, "barcode").slice(0, 64),
+      imageUrl: /^https:\/\//i.test(imageUrl) ? imageUrl.slice(0, 2048) : "",
       popular: truthy(get(row, "popular")),
       variants: [variant],
     };

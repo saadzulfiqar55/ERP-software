@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { DatabaseSchema } from "@/lib/db";
 import { ImmutableAuditLog, UserRole } from "@/lib/types";
 
@@ -28,7 +29,7 @@ export function appendAuditLog(
   const resolvedBranchId = params.branchId || DEFAULT_BRANCH_ID;
 
   const entry: ImmutableAuditLog = {
-    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: `aud-${crypto.randomUUID()}`,
     tenantId: resolvedTenantId,
     branchId: resolvedBranchId,
     timestamp: new Date().toISOString(),

@@ -158,27 +158,32 @@ function Alert({ children, tone = "error" }: { children: React.ReactNode; tone?:
  * third-party QR service. Always dark-on-white so phone cameras read it in dark mode too.
  */
 function TotpQrCode({ uri }: { uri: string }) {
-  const [svg, setSvg] = useState("");
+  const [dataUrl, setDataUrl] = useState("");
   useEffect(() => {
     let alive = true;
-    QRCode.toString(uri, { type: "svg", errorCorrectionLevel: "M", margin: 1, color: { dark: "#111111", light: "#ffffff" } })
-      .then((markup) => {
-        if (alive) setSvg(markup);
+    QRCode.toDataURL(uri, {
+      errorCorrectionLevel: "M",
+      margin: 1,
+      width: 192,
+      color: { dark: "#111111", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (alive) setDataUrl(url);
       })
       .catch(() => {
-        if (alive) setSvg("");
+        if (alive) setDataUrl("");
       });
     return () => {
       alive = false;
     };
   }, [uri]);
-  if (!svg) return null;
+  if (!dataUrl) return null;
   return (
-    <div
-      role="img"
-      aria-label="QR code to add StackLyra Platform to your authenticator app"
-      className="w-48 h-48 p-2 rounded-xl bg-white shadow-(--md-elevation-1) [&>svg]:w-full [&>svg]:h-full"
-      dangerouslySetInnerHTML={{ __html: svg }}
+    // eslint-disable-next-line @next/next/no-img-element -- locally generated TOTP QR data URL
+    <img
+      src={dataUrl}
+      alt="QR code to add StackLyra Platform to your authenticator app"
+      className="w-48 h-48 p-2 rounded-xl bg-white shadow-(--md-elevation-1)"
     />
   );
 }

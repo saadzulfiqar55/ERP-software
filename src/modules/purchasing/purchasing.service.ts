@@ -196,6 +196,9 @@ export const PurchasingService = {
     actor: UserProfile
   ): PurchaseOrder {
     assertTenantFeature(txDb.tenant, "inventory_catalog", "Inventory & Purchasing");
+    if (Array.isArray(input.lines) && input.lines.some((l) => l?.itemKind === "MATERIAL")) {
+      assertTenantFeature(txDb.tenant, "material_stock", "Material Stock Tracking");
+    }
     const supplier = findSupplier(txDb, input.supplierId);
     const now = new Date().toISOString();
     const expectedDate =
@@ -332,7 +335,11 @@ export const PurchasingService = {
     },
     actor: UserProfile
   ): { grn: GoodsReceipt; po: PurchaseOrder; ledgerEntry?: LedgerEntry } {
+    assertTenantFeature(txDb.tenant, "inventory_catalog", "Inventory & Purchasing");
     const { index, po } = findOrder(txDb, input.poId);
+    if (po.lines.some((l) => l.itemKind === "MATERIAL")) {
+      assertTenantFeature(txDb.tenant, "material_stock", "Material Stock Tracking");
+    }
     if (po.status !== "ORDERED" && po.status !== "PARTIALLY_RECEIVED") {
       throw new PurchasingError(
         po.status === "DRAFT"
@@ -396,17 +403,28 @@ export const PurchasingService = {
         const product = txDb.products[pi];
         stockBefore = product.stockQty;
         stockAfter = roundQty(product.stockQty + qty);
-        const prevQty = Math.max(0, product.stockQty);
+        const isSingleVariant = product.variants.length === 1;
         txDb.products[pi] = {
           ...product,
           stockQty: stockAfter,
           variants: product.variants.map((v) => {
             if (v.id !== line.variantId) return v;
+            // Weight moving-average cost strictly by this variant's own stock (not pooled sibling variants)
+            const prevVariantQty =
+              typeof v.stockQty === "number" && Number.isFinite(v.stockQty)
+                ? Math.max(0, v.stockQty)
+                : isSingleVariant
+                ? Math.max(0, product.stockQty)
+                : 0;
             const prevCost = Number.isFinite(v.costPrice) ? v.costPrice : fromMinorUnits(unitCostMinor);
             const avgMinor = Math.round(
-              (prevQty * Math.round(prevCost * 100) + qty * unitCostMinor) / (prevQty + qty)
+              (prevVariantQty * Math.round(prevCost * 100) + qty * unitCostMinor) / (prevVariantQty + qty)
             );
-            return { ...v, costPrice: fromMinorUnits(avgMinor) };
+            return {
+              ...v,
+              costPrice: fromMinorUnits(avgMinor),
+              stockQty: roundQty(prevVariantQty + qty),
+            };
           }),
         };
       }
@@ -448,7 +466,13 @@ export const PurchasingService = {
     // Supplier liability on the khata (skipped when the plan has no ledger, or the bill is 0).
     let ledgerEntry: LedgerEntry | undefined;
     const partyIndex = txDb.parties.findIndex((p) => p.id === po.supplierId && !p.isArchived);
-    if (totalMinor > 0 && partyIndex !== -1 && hasTenantFeature(txDb.tenant, "khata_ledger")) {
+    if (totalMinor > 0 && hasTenantFeature(txDb.tenant, "khata_ledger")) {
+      if (partyIndex === -1) {
+        throw new PurchasingError(
+          `Supplier "${po.supplierName}" is archived or missing; restore the supplier before posting this goods receipt.`,
+          409
+        );
+      }
       const party = txDb.parties[partyIndex];
       const journalLines: DoubleEntryLine[] = [
         { accountCode: "1300-INVENTORY", accountName: "Inventory / Purchases", debitMinor: totalMinor, creditMinor: 0 },

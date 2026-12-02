@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { appendAuditLog, DEFAULT_BRANCH_ID } from "@/core/audit";
 import { nextSequentialNumber } from "@/core/db";
 import {
@@ -44,6 +45,9 @@ export const AccountingService = {
       paymentMode: LedgerEntry["paymentMode"];
       customVoucherNo?: string;
       relatedOrderId?: string;
+      counterAccountCode?: string;
+      counterAccountName?: string;
+      customJournalLines?: DoubleEntryLine[];
     },
     actor: UserProfile
   ): LedgerEntry {
@@ -65,12 +69,32 @@ export const AccountingService = {
     }
 
     const party = txDb.parties[partyIndex];
+    if (!Number.isFinite(params.debitPkr) || !Number.isFinite(params.creditPkr)) {
+      throw new Error("Voucher debit and credit amounts must be finite numbers.");
+    }
+    if (params.debitPkr < 0 || params.creditPkr < 0) {
+      throw new Error("Voucher debit and credit amounts cannot be negative.");
+    }
     const debitMinor = toMinorUnits(params.debitPkr);
     const creditMinor = toMinorUnits(params.creditPkr);
+    if (debitMinor === 0 && creditMinor === 0) {
+      throw new Error("Voucher must specify a positive debit or credit amount.");
+    }
+    if (debitMinor > 0 && creditMinor > 0) {
+      throw new Error(
+        "A single voucher cannot have both debit and credit amounts. Post separate debit and credit vouchers."
+      );
+    }
     const netDeltaMinor = subtractMinor(debitMinor, creditMinor);
 
+    const counterCode = params.counterAccountCode || "1010-CASH-BANK";
+    const counterName =
+      params.counterAccountName || `Cash / ${params.paymentMode} Clearing`;
+
     const journalLines: DoubleEntryLine[] =
-      debitMinor > 0
+      params.customJournalLines && params.customJournalLines.length > 0
+        ? params.customJournalLines
+        : debitMinor > 0
         ? [
             {
               accountCode: `PARTY:${party.id}`,
@@ -79,16 +103,16 @@ export const AccountingService = {
               creditMinor: 0,
             },
             {
-              accountCode: "1010-CASH-BANK",
-              accountName: `Cash / ${params.paymentMode} Clearing`,
+              accountCode: counterCode,
+              accountName: counterName,
               debitMinor: 0,
               creditMinor: debitMinor,
             },
           ]
         : [
             {
-              accountCode: "1010-CASH-BANK",
-              accountName: `Cash / ${params.paymentMode} Clearing`,
+              accountCode: counterCode,
+              accountName: counterName,
               debitMinor: creditMinor,
               creditMinor: 0,
             },
@@ -121,7 +145,7 @@ export const AccountingService = {
       nextSequentialNumber(txDb, "VOUCHER", "VCH", new Date().getFullYear());
 
     const entry: LedgerEntry = {
-      id: `led-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      id: `led-${crypto.randomUUID()}`,
       tenantId,
       branchId: actor.branchId || DEFAULT_BRANCH_ID,
       createdAt: nowIso,
@@ -202,12 +226,17 @@ export const AccountingService = {
       new Date().getFullYear()
     );
 
+    const originalDebitMinor =
+      original.debitMinor !== undefined ? original.debitMinor : toMinorUnits(original.debit);
+    const originalCreditMinor =
+      original.creditMinor !== undefined ? original.creditMinor : toMinorUnits(original.credit);
+
     const reversal = this.postVoucher(
       txDb,
       {
         partyId: original.partyId,
-        debitPkr: original.credit,
-        creditPkr: original.debit,
+        debitPkr: fromMinorUnits(originalCreditMinor),
+        creditPkr: fromMinorUnits(originalDebitMinor),
         description: `REVERSAL of ${original.voucherNo}${reason ? ` (${reason})` : ""}: ${original.description}`,
         paymentMode: "REVERSAL_NOTE",
         customVoucherNo: revVoucherNo,

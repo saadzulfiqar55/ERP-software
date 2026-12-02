@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useId } from "react";
 import { M3Select } from "./Select";
 
 export interface OutlinedTextFieldProps {
@@ -41,7 +41,10 @@ export function OutlinedTextField({
   required = false,
   className = "",
 }: OutlinedTextFieldProps) {
+  const inputId = useId();
+  const hintId = useId();
   const hasError = Boolean(errorText);
+  const hasHint = Boolean(errorText || helperText);
 
   const containerStateStyles = hasError
     ? "border-md-error ring-2 ring-md-error/15"
@@ -59,6 +62,7 @@ export function OutlinedTextField({
         className={`relative rounded-[14px] bg-md-surface-container-lowest border transition-all duration-200 ${containerStateStyles}`}
       >
         <label
+          htmlFor={options ? undefined : inputId}
           className={`absolute -top-2.5 left-3 px-1.5 rounded bg-md-surface-container-lowest text-[11px] leading-tight tracking-[0.01em] transition-colors duration-200 select-none pointer-events-none ${labelColorStyles}`}
         >
           {label}
@@ -77,18 +81,26 @@ export function OutlinedTextField({
           />
         ) : multiline ? (
           <textarea
+            id={inputId}
             rows={rows}
             value={value}
             readOnly={readOnly}
+            required={required}
+            aria-invalid={hasError || undefined}
+            aria-describedby={hasHint ? hintId : undefined}
             placeholder={placeholder}
             onChange={(e) => onChange?.(e.target.value)}
             className="w-full px-3.5 py-3 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none resize-y"
           />
         ) : (
           <input
+            id={inputId}
             type={type}
             value={value}
             readOnly={readOnly}
+            required={required}
+            aria-invalid={hasError || undefined}
+            aria-describedby={hasHint ? hintId : undefined}
             placeholder={placeholder}
             onChange={(e) => onChange?.(e.target.value)}
             className={`w-full h-12 px-3.5 pt-0.5 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none ${
@@ -98,8 +110,9 @@ export function OutlinedTextField({
         )}
       </div>
 
-      {(errorText || helperText) && (
+      {hasHint && (
         <span
+          id={hintId}
           className={`mt-1.5 px-3 text-xs leading-snug ${
             hasError ? "text-md-error font-medium" : "text-md-on-surface-variant"
           }`}

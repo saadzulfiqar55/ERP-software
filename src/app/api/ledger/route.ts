@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
+import { assertTenantMutationOrigin } from "@/lib/config";
 import { readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
 import { readJournalPage } from "@/lib/db";
 import { appendAuditLog, DEFAULT_BRANCH_ID } from "@/core/audit";
@@ -42,6 +44,9 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    const originBlocked = assertTenantMutationOrigin(request);
+    if (originBlocked) return originBlocked;
+
     const sessionTenantId = await resolveAuthenticatedTenantId();
     if (!sessionTenantId) {
       return NextResponse.json(
@@ -79,20 +84,45 @@ export async function POST(request: Request) {
             "fiscal_period_locks",
             "Fiscal Period Locking"
           );
-          const targetKey = body.periodKey as string;
-          txDb.fiscalPeriods = (txDb.fiscalPeriods || []).map((fp) =>
-            fp.periodKey === targetKey
-              ? {
-                  ...fp,
-                  tenantId,
-                  isLocked: !fp.isLocked,
-                  lockedAt: !fp.isLocked ? new Date().toISOString() : undefined,
-                  lockedBy: !fp.isLocked
-                    ? `${actor.name} (${actor.role})`
-                    : undefined,
-                }
-              : fp
-          );
+          const targetKey = String(body.periodKey || "").trim();
+          if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(targetKey)) {
+            throw new Error('Fiscal period key must be in "YYYY-MM" format.');
+          }
+          const existingPeriods = txDb.fiscalPeriods || [];
+          const hasTarget = existingPeriods.some((fp) => fp.periodKey === targetKey);
+          if (hasTarget) {
+            txDb.fiscalPeriods = existingPeriods.map((fp) =>
+              fp.periodKey === targetKey
+                ? {
+                    ...fp,
+                    tenantId,
+                    isLocked: !fp.isLocked,
+                    lockedAt: !fp.isLocked ? new Date().toISOString() : undefined,
+                    lockedBy: !fp.isLocked
+                      ? `${actor.name} (${actor.role})`
+                      : undefined,
+                  }
+                : fp
+            );
+          } else {
+            const [y, m] = targetKey.split("-").map(Number);
+            const label = new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString("en-US", {
+              month: "long",
+              year: "numeric",
+              timeZone: "UTC",
+            });
+            txDb.fiscalPeriods = [
+              {
+                tenantId,
+                periodKey: targetKey,
+                label,
+                isLocked: true,
+                lockedAt: new Date().toISOString(),
+                lockedBy: `${actor.name} (${actor.role})`,
+              },
+              ...existingPeriods,
+            ];
+          }
           appendAuditLog(txDb, {
             tenantId,
             actorId: actor.id,
@@ -115,20 +145,36 @@ export async function POST(request: Request) {
 
         // 2. Create a new Party Account
         if (body.action === "CREATE_PARTY") {
-          const openingPkr = Number(body.openingBalance) || 0;
+          await assertActorPermission(txDb, "accounting:journal:post");
+          const name = String(body.name || "").trim();
+          if (!name || name.length > 120) {
+            throw new Error("Party name is required (max 120 characters).");
+          }
+          const partyType = body.type === "SUPPLIER" ? "SUPPLIER" : body.type === "CUSTOMER" ? "CUSTOMER" : null;
+          if (!partyType) {
+            throw new Error('Party type must be "CUSTOMER" or "SUPPLIER".');
+          }
+          const rawOpening = Number(body.openingBalance ?? 0);
+          if (!Number.isFinite(rawOpening)) {
+            throw new Error("Opening balance must be a finite number.");
+          }
+          const rawLimit = Number(body.creditLimit ?? 50000);
+          if (!Number.isFinite(rawLimit) || rawLimit < 0) {
+            throw new Error("Credit limit must be a non-negative number.");
+          }
           const newParty: PartyAccount = {
-            id: `party-${Date.now()}`,
+            id: `party-${crypto.randomUUID()}`,
             tenantId,
             branchId: actor.branchId || DEFAULT_BRANCH_ID,
-            name: body.name,
+            name,
             nameUrdu: "",
-            type: body.type,
-            phone: body.phone || "-",
-            ntnOrCnic: body.ntnOrCnic || "",
-            creditLimit: Number(body.creditLimit) || 50000,
-            currentBalance: openingPkr,
-            currentBalanceMinor: toMinorUnits(openingPkr),
-            notes: body.notes || "",
+            type: partyType,
+            phone: String(body.phone || "-").trim().slice(0, 40) || "-",
+            ntnOrCnic: String(body.ntnOrCnic || "").trim().slice(0, 40),
+            creditLimit: rawLimit,
+            currentBalance: rawOpening,
+            currentBalanceMinor: toMinorUnits(rawOpening),
+            notes: String(body.notes || "").trim().slice(0, 500),
             isArchived: false,
           };
           txDb.parties = [newParty, ...txDb.parties];
@@ -146,19 +192,47 @@ export async function POST(request: Request) {
           return { party: newParty };
         }
 
-        // 3. Edit an existing Party Account
+        // 3. Edit an existing Party Account (profile metadata only — balances can only change via vouchers)
         if (body.action === "EDIT_PARTY") {
-          const updatedParty = body.party as PartyAccount;
-          txDb.parties = txDb.parties.map((p) =>
-            p.id === updatedParty.id
-              ? {
-                  ...p,
-                  ...updatedParty,
-                  tenantId,
-                  currentBalanceMinor: toMinorUnits(updatedParty.currentBalance),
-                }
-              : p
-          );
+          await assertActorPermission(txDb, "accounting:journal:post");
+          const rawParty = body.party as Partial<PartyAccount> | undefined;
+          const targetId = String(rawParty?.id || "").trim();
+          const existing = txDb.parties.find((p) => p.id === targetId && p.tenantId === tenantId);
+          if (!existing) {
+            throw new Error("Party account not found.");
+          }
+          const nextName =
+            rawParty?.name !== undefined ? String(rawParty.name).trim() : existing.name;
+          if (!nextName || nextName.length > 120) {
+            throw new Error("Party name is required (max 120 characters).");
+          }
+          const nextLimit =
+            rawParty?.creditLimit !== undefined ? Number(rawParty.creditLimit) : existing.creditLimit;
+          if (!Number.isFinite(nextLimit) || nextLimit < 0) {
+            throw new Error("Credit limit must be a non-negative number.");
+          }
+          const updated: PartyAccount = {
+            ...existing,
+            name: nextName,
+            nameUrdu:
+              rawParty?.nameUrdu !== undefined
+                ? String(rawParty.nameUrdu).trim().slice(0, 120)
+                : existing.nameUrdu,
+            phone:
+              rawParty?.phone !== undefined
+                ? String(rawParty.phone).trim().slice(0, 40) || "-"
+                : existing.phone,
+            ntnOrCnic:
+              rawParty?.ntnOrCnic !== undefined
+                ? String(rawParty.ntnOrCnic).trim().slice(0, 40)
+                : existing.ntnOrCnic,
+            creditLimit: nextLimit,
+            notes:
+              rawParty?.notes !== undefined
+                ? String(rawParty.notes).trim().slice(0, 500)
+                : existing.notes,
+          };
+          txDb.parties = txDb.parties.map((p) => (p.id === targetId ? updated : p));
           // Ledger entries keep the party name they were posted with (history is immutable);
           // screens show the current name from the party record.
           appendAuditLog(txDb, {
@@ -169,10 +243,10 @@ export async function POST(request: Request) {
             module: "ACCOUNTING",
             action: "UPDATE",
             entityType: "PartyAccount",
-            entityId: updatedParty.id,
-            summary: `Updated Khata account "${updatedParty.name}".`,
+            entityId: updated.id,
+            summary: `Updated Khata account "${updated.name}".`,
           });
-          return { party: updatedParty };
+          return { party: updated };
         }
 
         // 4. Soft-Archive Party Account (`isArchived: true`)

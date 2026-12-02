@@ -19,7 +19,7 @@ export type PaymentMethod =
   | "SPLIT"
   | "KHATA_CREDIT";
 
-export type PRASyncStatus = "SYNCED" | "PENDING_OFFLINE" | "EXEMPT" | "FAILED";
+export type PRASyncStatus = "SYNCED" | "SIMULATED" | "PENDING_OFFLINE" | "EXEMPT" | "FAILED";
 
 export type UserRole = "ADMIN" | "MANAGER" | "CASHIER";
 
@@ -257,6 +257,8 @@ export interface ProductVariant {
   price: number;
   costPrice: number;
   priceMinor?: number; // Integer paisa (PKR * 100)
+  /** Per-variant stock on hand for multi-variant retail SKUs. */
+  stockQty?: number;
 }
 
 export interface Product {
@@ -306,6 +308,8 @@ export interface PRAConfig {
   posId: string;
   imsEndpointUrl: string;
   apiToken: string;
+  /** Write-only indicator sent to clients instead of exposing the raw bearer secret. */
+  hasApiToken?: boolean;
   cashTaxRate: number;
   cardTaxRate: number;
   retailTaxRate: number;
@@ -356,6 +360,7 @@ export interface Order {
   praQrPayload: string;
   praSyncStatus: PRASyncStatus;
   praResponseCode?: string;
+  journalLines?: DoubleEntryLine[];
   cashierName: string;
 }
 

@@ -121,15 +121,24 @@ export function buildScopedStateResponse(
       ? tenantUsers
       : tenantUsers.filter((u) => u.role !== "ADMIN");
 
+  const visibleSessionLogs =
+    actor.role === "ADMIN"
+      ? db.sessionAuditLogs
+      : (db.sessionAuditLogs || []).filter((l) => l.userId === actor.id);
+
   return {
     ...db,
     tenant: db.tenant,
     saasPlans: Object.values(SAAS_PLANS),
     idempotencyRecords: [],
-    praConfig: canManageSettings
-      ? db.praConfig
-      : { ...db.praConfig, apiToken: "" },
+    // Write-only secret: never expose the raw PRA API bearer token to client browsers or caches.
+    praConfig: {
+      ...db.praConfig,
+      apiToken: "",
+      hasApiToken: Boolean(db.praConfig.apiToken && db.praConfig.apiToken.trim()),
+    },
     users: visibleUsers.map((u) => sanitizeUserForClient(u, actor)),
+    sessionAuditLogs: visibleSessionLogs,
     // Even masked, the URI reveals the platform database host, so only the platform owner sees it.
     // Database connection details are platform infrastructure, never shown to tenant sessions.
     mongoConfig: false

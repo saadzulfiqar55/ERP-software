@@ -101,18 +101,41 @@ export function mapDataLayerError(
     };
   }
   const pgCode = (err as { code?: unknown })?.code;
-  const isPgError =
-    typeof pgCode === "string" &&
-    (/^[0-9A-Z]{5}$/.test(pgCode) || /^(ECONN|ETIMEDOUT|ENOTFOUND|CONNECT_TIMEOUT|CONNECTION_)/.test(pgCode));
-  if (isPgError) {
-    console.error("[db] query failed:", pgCode, err instanceof Error ? err.message : err);
-    return {
-      status: 503,
-      body: {
-        error: "The database is temporarily unavailable. Nothing was saved; please retry.",
-        code: "DB_UNAVAILABLE",
-      },
-    };
+  if (typeof pgCode === "string") {
+    // Deterministic constraint & data errors should NOT be retried as 503 outages.
+    if (pgCode === "23505") {
+      return {
+        status: 409,
+        body: {
+          error: "A record with this unique identifier already exists.",
+          code: "DUPLICATE_CONFLICT",
+        },
+      };
+    }
+    if (/^(22|23)/.test(pgCode)) {
+      console.error("[db] data constraint error:", pgCode, err instanceof Error ? err.message : err);
+      return {
+        status: 400,
+        body: {
+          error: "The submitted data violated a database constraint and could not be saved.",
+          code: "INVALID_DATA",
+        },
+      };
+    }
+    const isTransient =
+      /^(08|40|53|57|55P03)/.test(pgCode) ||
+      /^(ECONN|ETIMEDOUT|ENOTFOUND|CONNECT_TIMEOUT|CONNECTION_)/.test(pgCode) ||
+      /^[0-9A-Z]{5}$/.test(pgCode);
+    if (isTransient) {
+      console.error("[db] query failed:", pgCode, err instanceof Error ? err.message : err);
+      return {
+        status: 503,
+        body: {
+          error: "The database is temporarily unavailable. Nothing was saved; please retry.",
+          code: "DB_UNAVAILABLE",
+        },
+      };
+    }
   }
   return null;
 }

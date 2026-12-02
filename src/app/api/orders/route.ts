@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { assertTenantMutationOrigin } from "@/lib/config";
 import { isoParam, readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
 import { readJournalPage } from "@/lib/db";
 import {
@@ -41,6 +42,9 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    const originBlocked = assertTenantMutationOrigin(request);
+    if (originBlocked) return originBlocked;
+
     const sessionTenantId = await resolveAuthenticatedTenantId();
     if (!sessionTenantId) {
       return NextResponse.json(

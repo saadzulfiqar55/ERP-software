@@ -1,8 +1,11 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useId, useRef } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
+
+// Track nested dialogs so Escape and focus-trapping apply only to the top-most dialog.
+const openDialogStack: string[] = [];
 
 /**
  * Reusable Material 3 Dialog.
@@ -32,6 +35,7 @@ export function Dialog({
   /** false while work is in flight so a stray click cannot abandon it */
   dismissible?: boolean;
 }) {
+  const titleId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
@@ -41,8 +45,12 @@ export function Dialog({
   useEffect(() => {
     if (!open) return;
     const opener = document.activeElement as HTMLElement | null;
+    const wasEmpty = openDialogStack.length === 0;
     const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    openDialogStack.push(titleId);
+    if (wasEmpty) {
+      document.body.style.overflow = "hidden";
+    }
 
     const focusables = () =>
       Array.from(
@@ -54,6 +62,7 @@ export function Dialog({
     (first || panelRef.current)?.focus();
 
     const onKey = (e: KeyboardEvent) => {
+      if (openDialogStack[openDialogStack.length - 1] !== titleId) return;
       if (e.key === "Escape" && dismissRef.current) {
         e.stopPropagation();
         closeRef.current();
@@ -75,10 +84,14 @@ export function Dialog({
     document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("keydown", onKey, true);
-      document.body.style.overflow = prevOverflow;
+      const idx = openDialogStack.lastIndexOf(titleId);
+      if (idx !== -1) openDialogStack.splice(idx, 1);
+      if (openDialogStack.length === 0) {
+        document.body.style.overflow = prevOverflow;
+      }
       opener?.focus?.();
     };
-  }, [open]);
+  }, [open, titleId]);
 
   // Rendered at the document root: an animated (transformed) ancestor would otherwise become
   // the containing block for `position: fixed` and trap the scrim inside the page content.
@@ -102,7 +115,7 @@ export function Dialog({
         ref={panelRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="md-dialog-title"
+        aria-labelledby={titleId}
         tabIndex={-1}
         className={`w-full ${width} max-h-[92dvh] sm:max-h-[88vh] flex flex-col overflow-hidden bg-md-surface-container-lowest rounded-t-[32px] sm:rounded-[32px] shadow-(--md-elevation-3) outline-none md-anim-sheet`}
       >
@@ -117,7 +130,7 @@ export function Dialog({
           )}
           <div className="flex-1 min-w-0">
             <h2
-              id="md-dialog-title"
+              id={titleId}
               className="font-display text-xl leading-7 font-bold text-md-on-surface"
             >
               {title}

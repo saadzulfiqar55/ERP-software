@@ -182,6 +182,8 @@ export function M3Select({
 }) {
   const [open, setOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const highlightedIndexRef = useRef(-1);
+  highlightedIndexRef.current = highlightedIndex;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const listboxId = useId();
@@ -194,6 +196,12 @@ export function M3Select({
     if (!open) return;
     const idx = options.findIndex((o) => o.value === stringValue);
     setHighlightedIndex(idx >= 0 ? idx : 0);
+    // Only reset highlight when the menu transitions to open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -220,9 +228,9 @@ export function M3Select({
         setHighlightedIndex((prev) =>
           options.length ? (prev - 1 + options.length) % options.length : -1
         );
-      } else if (e.key === "Enter" && highlightedIndex >= 0) {
+      } else if (e.key === "Enter" && highlightedIndexRef.current >= 0) {
         e.preventDefault();
-        const chosen = options[highlightedIndex];
+        const chosen = options[highlightedIndexRef.current];
         if (chosen) {
           onChange?.(chosen.value);
           setOpen(false);
@@ -237,7 +245,7 @@ export function M3Select({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, options, stringValue, highlightedIndex, onChange]);
+  }, [open, options, onChange]);
 
   return (
     <>
@@ -322,6 +330,8 @@ export function CompactSelect({
 }) {
   const [open, setOpen] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const highlightedIndexRef = useRef(-1);
+  highlightedIndexRef.current = highlightedIndex;
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const listboxId = useId();
@@ -333,6 +343,12 @@ export function CompactSelect({
     if (!open) return;
     const idx = options.findIndex((o) => o.value === value);
     setHighlightedIndex(idx >= 0 ? idx : 0);
+    // Only reset highlight when the menu transitions to open
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
 
     const onPointerDown = (e: MouseEvent) => {
       const target = e.target as Node;
@@ -359,9 +375,9 @@ export function CompactSelect({
         setHighlightedIndex((prev) =>
           options.length ? (prev - 1 + options.length) % options.length : -1
         );
-      } else if (e.key === "Enter" && highlightedIndex >= 0) {
+      } else if (e.key === "Enter" && highlightedIndexRef.current >= 0) {
         e.preventDefault();
-        const chosen = options[highlightedIndex];
+        const chosen = options[highlightedIndexRef.current];
         if (chosen) {
           onChange(chosen.value);
           setOpen(false);
@@ -376,7 +392,7 @@ export function CompactSelect({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [open, options, value, highlightedIndex, onChange]);
+  }, [open, options, onChange]);
 
   const variantClasses: Record<"tonal" | "chip" | "subtle", string> = {
     tonal:

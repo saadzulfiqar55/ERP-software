@@ -23,6 +23,10 @@ export function calculateSalesTax(
   const safeDiscount = Math.min(Math.max(0, discountAmount), grossSubtotal);
   const discountRatio = grossSubtotal > 0 ? (grossSubtotal - safeDiscount) / grossSubtotal : 1;
 
+  const clampedCashRatio = Number.isFinite(splitCashRatio)
+    ? Math.min(1, Math.max(0, splitCashRatio))
+    : 0.5;
+
   // Determine applicable rate for standard items based on payment method
   let baseRate = config.cashTaxRate;
   let effectiveTaxRateLabel = `${config.cashTaxRate}% (Cash GST)`;
@@ -31,7 +35,6 @@ export function calculateSalesTax(
     baseRate = config.cardTaxRate;
     effectiveTaxRateLabel = `${config.cardTaxRate}% (Card/Digital PRA)`;
   } else if (paymentMethod === "SPLIT") {
-    const clampedCashRatio = Math.min(1, Math.max(0, splitCashRatio));
     const cardRatio = 1 - clampedCashRatio;
     baseRate = Number(
       (config.cashTaxRate * clampedCashRatio + config.cardTaxRate * cardRatio).toFixed(2)
@@ -56,8 +59,11 @@ export function calculateSalesTax(
       continue;
     }
 
-    // Use retail rate if explicitly configured and item is retail inclusive, otherwise restaurant PRA rate
-    const itemRate = baseRate;
+    // Apply retail GST rate for retail items; restaurant items use cash/card/split PRA rates
+    const itemRate =
+      item.segment === "RETAIL" && Number.isFinite(config.retailTaxRate)
+        ? config.retailTaxRate
+        : baseRate;
 
     if (item.taxMode === "INCLUSIVE") {
       // Price already includes tax: Net = Gross / (1 + r)
@@ -88,7 +94,13 @@ export function calculateSalesTax(
     cashPortionTax = 0;
     cardPortionTax = totalSalesTax;
   } else if (paymentMethod === "SPLIT") {
-    cashPortionTax = Math.round(totalSalesTax * splitCashRatio);
+    const weightedCashTax = config.cashTaxRate * clampedCashRatio;
+    const weightedCardTax = config.cardTaxRate * (1 - clampedCashRatio);
+    const totalWeight = weightedCashTax + weightedCardTax;
+    cashPortionTax =
+      totalWeight > 0
+        ? Math.round((totalSalesTax * weightedCashTax) / totalWeight)
+        : Math.round(totalSalesTax * clampedCashRatio);
     cardPortionTax = totalSalesTax - cashPortionTax;
   }
 

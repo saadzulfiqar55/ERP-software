@@ -12,7 +12,7 @@ export function toMinorUnits(pkrAmount: number): number {
 
 export function fromMinorUnits(minorUnits: number): number {
   if (!Number.isFinite(minorUnits)) return 0;
-  return Math.round(minorUnits / 100);
+  return Math.round(minorUnits) / 100;
 }
 
 export function addMinor(...amountsMinor: number[]): number {
@@ -32,6 +32,21 @@ export function multiplyMinorByRate(amountMinor: number, percentRate: number): n
  * Enforces Double-Entry Accounting Invariant: Sum(Debits) === Sum(Credits)
  */
 export function assertBalancedJournal(lines: DoubleEntryLine[]): void {
+  if (!Array.isArray(lines) || lines.length === 0) {
+    throw new Error("Double-Entry Journal rejected: journal must contain at least one line.");
+  }
+  for (const line of lines) {
+    if (
+      !Number.isFinite(line.debitMinor) ||
+      !Number.isFinite(line.creditMinor) ||
+      line.debitMinor < 0 ||
+      line.creditMinor < 0
+    ) {
+      throw new Error(
+        `Invalid Double-Entry Journal line on "${line.accountCode}": debit and credit amounts must be finite and non-negative.`
+      );
+    }
+  }
   const totalDebit = lines.reduce((sum, l) => sum + Math.round(l.debitMinor), 0);
   const totalCredit = lines.reduce((sum, l) => sum + Math.round(l.creditMinor), 0);
 

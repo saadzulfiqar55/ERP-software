@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { assertTenantMutationOrigin } from "@/lib/config";
 import { assertActorPermission } from "@/core/auth";
 import { hasGranularPermission } from "@/core/auth/permissions";
 import { readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
@@ -117,6 +118,9 @@ type Body = {
  * Every action runs in one tenant transaction and returns the refreshed purchasing view.
  */
 export async function POST(request: Request) {
+  const originBlocked = assertTenantMutationOrigin(request);
+  if (originBlocked) return originBlocked;
+
   let body: Body;
   try {
     body = (await request.json()) as Body;

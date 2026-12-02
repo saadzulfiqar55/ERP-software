@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   BarChart3,
@@ -88,6 +88,7 @@ import {
   SegmentedButton,
   Snackbar,
   StatusChip,
+  Switch,
   ThemeSelector,
   ThemeToggle,
 } from "@/components/ui/m3";
@@ -129,6 +130,7 @@ function formatPriceRange(variants: { price: number }[]): string {
 import { ERP_VERSION_TAG } from "@/lib/version";
 import {
   clearDurableSnapshot,
+  clearTenantCrashStore,
   getTenantScopedKey,
   POS_DRAFT_KEY,
   PosDraftSnapshot,
@@ -290,13 +292,13 @@ export function AlbarkaMaterial3ERP({
   const [newServerInput, setNewServerInput] = useState<string>("");
   const [customerName, setCustomerName] = useState<string>("");
   const [customerPhone, setCustomerPhone] = useState<string>("");
-  const [buyerNtnCnic] = useState<string>("");
+  const [buyerNtnCnic, setBuyerNtnCnic] = useState<string>("");
   const [selectedKhataId, setSelectedKhataId] = useState<string>("");
   const [cart, setCart] = useState<CartItem[]>([]);
 
   // Billing & Tax Controls
   const [discountAmount, setDiscountAmount] = useState<number>(0);
-  const [includeServiceCharge] = useState<boolean>(false);
+  const [includeServiceCharge, setIncludeServiceCharge] = useState<boolean>(false);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("CASH");
   const [splitCashRatio, setSplitCashRatio] = useState<number>(0.5);
   const [cashTendered, setCashTendered] = useState<string>("");
@@ -391,7 +393,14 @@ export function AlbarkaMaterial3ERP({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const activeTenantId = currentUser?.tenantId || tenant?.id || "ten-stacklyra";
+  const activeTenantId = currentUser?.tenantId || tenant?.id || "";
+  const activeTenantIdRef = useRef<string>(activeTenantId);
+  activeTenantIdRef.current = activeTenantId;
+  const syncQueueRef = useRef<QueuedMutation[]>(syncQueue);
+  syncQueueRef.current = syncQueue;
+  const syncingQueueRef = useRef<boolean>(syncingQueue);
+  syncingQueueRef.current = syncingQueue;
+
   const scopedWorkspaceCacheKey = getTenantScopedKey(
     WORKSPACE_CACHE_KEY,
     activeTenantId
@@ -402,17 +411,31 @@ export function AlbarkaMaterial3ERP({
     partial: Record<string, unknown>,
     explicitTenantId?: string
   ) {
-    const key = getTenantScopedKey(
-      WORKSPACE_CACHE_KEY,
-      explicitTenantId || activeTenantId
-    );
+    const tid = explicitTenantId || activeTenantIdRef.current;
+    if (!tid) return;
+    const key = getTenantScopedKey(WORKSPACE_CACHE_KEY, tid);
     const prev = readSyncJson<Record<string, unknown>>(key) || {};
-    writeDurableSnapshot(key, { ...prev, ...partial });
+    const sanitizedPartial = { ...partial };
+    // Never persist raw PRA API bearer tokens to browser storage (P0-3).
+    if (
+      sanitizedPartial.praConfig &&
+      typeof sanitizedPartial.praConfig === "object"
+    ) {
+      sanitizedPartial.praConfig = {
+        ...(sanitizedPartial.praConfig as Record<string, unknown>),
+        apiToken: "",
+      };
+    }
+    writeDurableSnapshot(key, { ...prev, ...sanitizedPartial });
   }
 
   function persistSyncQueue(next: QueuedMutation[], explicitTenantId?: string) {
+    syncQueueRef.current = next;
     setSyncQueue(next);
-    writeDurableOutbox(next, explicitTenantId || activeTenantId);
+    const tid = explicitTenantId || activeTenantIdRef.current;
+    if (tid) {
+      writeDurableOutbox(next, tid);
+    }
   }
 
   // Continuously checkpoint active POS order to IndexedDB + localStorage scoped by tenantId
@@ -462,13 +485,17 @@ export function AlbarkaMaterial3ERP({
   ]);
 
   async function flushSyncQueue(overrideQueue?: QueuedMutation[]) {
-    const queueToRun = overrideQueue ?? syncQueue;
-    if (queueToRun.length === 0 || syncingQueue) return;
+    const queueToRun = overrideQueue ?? syncQueueRef.current;
+    if (queueToRun.length === 0 || syncingQueueRef.current) return;
     if (typeof navigator !== "undefined" && !navigator.onLine) return;
 
+    syncingQueueRef.current = true;
     setSyncingQueue(true);
     const remaining: QueuedMutation[] = [];
     let syncedCount = 0;
+    let rejectedCount = 0;
+    let lastRejectionMsg = "";
+    let authExpired = false;
 
     for (let i = 0; i < queueToRun.length; i++) {
       const item = queueToRun[i];
@@ -478,9 +505,23 @@ export function AlbarkaMaterial3ERP({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(item.payload),
         });
+        if (res.status === 401) {
+          // Keep offline changes queued until user signs back in (never drop on expired session).
+          authExpired = true;
+          remaining.push(...queueToRun.slice(i));
+          break;
+        }
         if (!res.ok && res.status >= 500) {
           remaining.push(...queueToRun.slice(i));
           break;
+        }
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          rejectedCount++;
+          lastRejectionMsg =
+            (errData as { error?: string }).error ||
+            `${item.label || "Offline change"} was rejected (HTTP ${res.status}).`;
+          continue;
         }
         syncedCount++;
       } catch {
@@ -490,8 +531,18 @@ export function AlbarkaMaterial3ERP({
     }
 
     persistSyncQueue(remaining);
+    syncingQueueRef.current = false;
     setSyncingQueue(false);
-    if (syncedCount > 0 && remaining.length === 0) {
+    if (authExpired) {
+      notifySaved("Session expired — sign in again to sync pending offline changes.");
+    } else if (rejectedCount > 0) {
+      notifySaved(
+        `${rejectedCount} offline change(s) rejected: ${lastRejectionMsg}${
+          syncedCount > 0 ? ` (${syncedCount} synced)` : ""
+        }`
+      );
+      if (syncedCount > 0) void fetchScopedState();
+    } else if (syncedCount > 0 && remaining.length === 0) {
       notifySaved(`Synced ${syncedCount} offline change(s) to cloud.`);
       void fetchScopedState();
     }
@@ -551,7 +602,7 @@ export function AlbarkaMaterial3ERP({
         payload,
         createdAt: new Date().toISOString(),
       };
-      persistSyncQueue([...syncQueue, entry]);
+      persistSyncQueue([...syncQueueRef.current, entry]);
       return { ok: true, queued: true };
     }
   }
@@ -568,10 +619,14 @@ export function AlbarkaMaterial3ERP({
     setProducts(data.products || []);
     setOrders(data.orders || []);
     if (data.erpInvoices) setErpInvoices(data.erpInvoices);
-    setParties(data.parties || []);
-    if (data.parties?.[0]?.id) {
-      setSelectedKhataId((prev) => prev || data.parties[0].id);
-      setSelectedPartyId((prev) => prev || data.parties[0].id);
+    const nextParties: PartyAccount[] = data.parties || [];
+    setParties(nextParties);
+    const firstCustomer = nextParties.find((p) => p.type === "CUSTOMER");
+    if (firstCustomer?.id) {
+      setSelectedKhataId((prev) => prev || firstCustomer.id);
+    }
+    if (nextParties[0]?.id) {
+      setSelectedPartyId((prev) => prev || nextParties[0].id);
     }
     setLedger(data.ledger || []);
     if (data.users) setUsers(data.users);
@@ -800,14 +855,22 @@ export function AlbarkaMaterial3ERP({
     }
   }
 
-  /** Clears the signed-in view (after signing out here, or being signed out elsewhere). */
+  /** Clears the signed-in view and removes cached tenant data from browser storage (P0-3). */
   function resetToSignedOut() {
+    clearTenantCrashStore(activeTenantIdRef.current);
     setActiveSession(null);
     setCurrentUser(null);
+    setProducts([]);
+    setOrders([]);
+    setErpInvoices([]);
     setLedger([]);
     setParties([]);
     setWaitingTasks([]);
+    setStockMonitor([]);
     setImmutableAuditLogs([]);
+    setCashierShifts([]);
+    setFiscalPeriods([]);
+    setPraConfig((prev) => ({ ...prev, apiToken: "", hasApiToken: false }));
     setSummary(null);
     setActiveNav("dashboard");
     void fetchScopedState();
@@ -1146,6 +1209,7 @@ export function AlbarkaMaterial3ERP({
       discountAmount: liveTaxBreakdown.discountAmount,
       serviceCharge: liveTaxBreakdown.serviceCharge,
       paymentMethod,
+      splitCashRatio,
       cashPaid,
       cardPaid,
       changeReturned,
@@ -1216,7 +1280,7 @@ export function AlbarkaMaterial3ERP({
       });
       const data = await res.json();
       if (res.ok) {
-        persistSyncQueue(syncQueue.filter((q) => q.id !== outboxId));
+        persistSyncQueue(queueWithSale.filter((q) => q.id !== outboxId));
         setOrders(data.db.orders);
         setProducts(data.db.products);
         setParties(data.db.parties);
@@ -1232,7 +1296,7 @@ export function AlbarkaMaterial3ERP({
         clearDurableSnapshot(scopedPosDraftKey);
       } else {
         // Explicit server/domain rejection (stock, locked fiscal period, auth): remove stale outbox entry
-        persistSyncQueue(syncQueue.filter((q) => q.id !== outboxId));
+        persistSyncQueue(queueWithSale.filter((q) => q.id !== outboxId));
         notifySaved(data.error || "Order rejected by domain guard.");
       }
     } catch {
@@ -1496,24 +1560,38 @@ export function AlbarkaMaterial3ERP({
     }
   }
 
-  async function handleReconcileShift(e: React.FormEvent) {
+  async function handleReconcileShift(e: React.FormEvent, closeShift = false) {
     e.preventDefault();
     const countedCashPkr = Number(countedCashInput);
-    if (!Number.isFinite(countedCashPkr) || countedCashPkr < 0) return;
+    if (!Number.isFinite(countedCashPkr) || countedCashPkr < 0) {
+      notifySaved("Enter a valid non-negative counted cash amount.");
+      return;
+    }
 
-    const res = await fetch("/api/state", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        reconcileShift: { countedCashPkr },
-      }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.cashierShifts) setCashierShifts(data.cashierShifts);
-      if (data.immutableAuditLogs)
-        setImmutableAuditLogs(data.immutableAuditLogs);
-      notifySaved("Cashier shift register reconciled and variance recorded.");
+    try {
+      const res = await fetch("/api/state", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          reconcileShift: { countedCashPkr, close: closeShift },
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.cashierShifts) setCashierShifts(data.cashierShifts);
+        if (data.immutableAuditLogs)
+          setImmutableAuditLogs(data.immutableAuditLogs);
+        setCountedCashInput("");
+        notifySaved(
+          closeShift
+            ? "Cashier shift closed (Z-Report recorded)."
+            : "Cashier shift register reconciled and variance recorded."
+        );
+      } else {
+        notifySaved(data.error || "Failed to reconcile shift.");
+      }
+    } catch {
+      notifySaved("Network error while reconciling shift.");
     }
   }
 
@@ -1523,15 +1601,21 @@ export function AlbarkaMaterial3ERP({
       notifySaved("Only Admin profile can modify PRA fiscal parameters.");
       return;
     }
-    const res = await fetch("/api/state", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ praConfig }),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      setPraConfig(data.praConfig);
-      notifySaved("PRA e-IMS settings & GST rates saved.");
+    try {
+      const res = await fetch("/api/state", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ praConfig }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setPraConfig(data.praConfig);
+        notifySaved("PRA e-IMS settings & GST rates saved.");
+      } else {
+        notifySaved(data.error || "Failed to save PRA settings.");
+      }
+    } catch {
+      notifySaved("Network error while saving PRA settings.");
     }
   }
 
@@ -3040,6 +3124,7 @@ export function AlbarkaMaterial3ERP({
             <InvoicesView
               key={invoiceViewKey}
               initialMode={invoiceViewKey}
+              tenantId={activeTenantId}
               parties={parties}
               products={products}
               invoices={erpInvoices}
@@ -3483,6 +3568,110 @@ export function AlbarkaMaterial3ERP({
                         />
                       ))}
                     </div>
+
+                    {/* Payment-specific controls: Cash Tendered, Split Ratio, Customer Khata Picker */}
+                    {paymentMethod === "CASH" && (
+                      <div className="pt-2 space-y-1.5">
+                        <OutlinedTextField
+                          label="Cash received (PKR)"
+                          type="number"
+                          mono
+                          value={cashTendered}
+                          placeholder={String(liveTaxBreakdown.grandTotal)}
+                          onChange={setCashTendered}
+                        />
+                        {Number(cashTendered) > liveTaxBreakdown.grandTotal && (
+                          <div className="flex justify-between text-xs px-1 font-mono text-md-success font-medium">
+                            <span>Change due</span>
+                            <span>
+                              PKR{" "}
+                              {(
+                                Number(cashTendered) - liveTaxBreakdown.grandTotal
+                              ).toLocaleString()}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {paymentMethod === "SPLIT" && (
+                      <div className="pt-2 p-3 rounded-xl bg-md-surface-container-low space-y-2 text-xs">
+                        <div className="flex justify-between font-medium text-md-on-surface">
+                          <span>Cash: {Math.round(splitCashRatio * 100)}%</span>
+                          <span>Card: {Math.round((1 - splitCashRatio) * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          aria-label="Split cash percentage"
+                          value={Math.round(splitCashRatio * 100)}
+                          onChange={(e) => setSplitCashRatio(Number(e.target.value) / 100)}
+                          className="w-full accent-(--md-primary)"
+                        />
+                        <div className="flex justify-between font-mono text-md-on-surface-variant">
+                          <span>
+                            PKR {Math.round(liveTaxBreakdown.grandTotal * splitCashRatio).toLocaleString()} cash
+                          </span>
+                          <span>
+                            PKR {(liveTaxBreakdown.grandTotal - Math.round(liveTaxBreakdown.grandTotal * splitCashRatio)).toLocaleString()} card
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {paymentMethod === "KHATA_CREDIT" && (
+                      <div className="pt-2">
+                        {parties.filter((p) => p.type === "CUSTOMER").length > 0 ? (
+                          <OutlinedTextField
+                            label="Customer Khata account"
+                            value={selectedKhataId}
+                            onChange={setSelectedKhataId}
+                            options={parties
+                              .filter((p) => p.type === "CUSTOMER")
+                              .map((p) => ({
+                                value: p.id,
+                                label: `${p.name} (Bal: PKR ${p.currentBalance.toLocaleString()})`,
+                              }))}
+                          />
+                        ) : (
+                          <div className="text-xs text-md-error bg-md-error-container/50 rounded-xl px-3 py-2">
+                            Add a Customer party in Accounting / Khata before billing on credit.
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Discount (Manager/Admin), Buyer NTN/CNIC & Service Charge */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
+                      {currentUser?.permissions.canApproveDiscounts && (
+                        <OutlinedTextField
+                          label="Discount (PKR)"
+                          type="number"
+                          mono
+                          value={discountAmount || ""}
+                          placeholder="0"
+                          onChange={(v) =>
+                            setDiscountAmount(Math.max(0, Number(v) || 0))
+                          }
+                        />
+                      )}
+                      <OutlinedTextField
+                        label="Buyer NTN / CNIC (optional)"
+                        mono
+                        value={buyerNtnCnic}
+                        placeholder="e.g. 1234567-8"
+                        onChange={setBuyerNtnCnic}
+                      />
+                    </div>
+                    {praConfig.serviceChargePercent > 0 && (
+                      <Switch
+                        checked={includeServiceCharge}
+                        onChange={setIncludeServiceCharge}
+                        label={`Service charge (${praConfig.serviceChargePercent}%)`}
+                      />
+                    )}
                   </div>
 
                   {/* Totals Summary (surface-container-low) */}
@@ -4489,89 +4678,139 @@ export function AlbarkaMaterial3ERP({
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                 {/* Cashier Shift Reconciliation */}
                 <Card className="lg:col-span-6 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-base font-semibold text-md-on-surface">
-                      Cashier shift &amp; drawer reconciliation
-                    </h2>
-                    <StatusChip
-                      label={cashierShifts[0] ? `Shift ${cashierShifts[0].status}` : "No Shift Open"}
-                      variant={cashierShifts[0] ? "success" : "neutral"}
-                    />
-                  </div>
-
-                  {cashierShifts[0] ? (
-                    <div className="space-y-4">
-                      <div className="grid grid-cols-3 gap-3 text-sm">
-                        <div className="p-3.5 rounded-2xl bg-md-surface-container-low">
-                          <div className="text-xs text-md-on-surface-variant">
-                            Opening float
-                          </div>
-                          <div className="font-mono font-medium tabular-nums mt-1">
-                            PKR{" "}
-                            {(
-                              cashierShifts[0].openingFloatMinor / 100
-                            ).toLocaleString()}
-                          </div>
-                        </div>
-                        <div className="p-3.5 rounded-2xl bg-md-surface-container-low">
-                          <div className="text-xs text-md-on-surface-variant">
-                            Cash sales
-                          </div>
-                          <div className="font-mono font-medium tabular-nums mt-1">
-                            PKR{" "}
-                            {(
-                              cashierShifts[0].cashSalesMinor / 100
-                            ).toLocaleString()}
-                          </div>
-                        </div>
-                        <div className="p-3.5 rounded-2xl bg-md-primary-container text-md-on-primary-container">
-                          <div className="text-xs">Expected cash</div>
-                          <div className="font-mono font-semibold tabular-nums mt-1">
-                            PKR{" "}
-                            {(
-                              cashierShifts[0].expectedClosingCashMinor / 100
-                            ).toLocaleString()}
-                          </div>
-                        </div>
-                      </div>
-
-                      <form
-                        onSubmit={handleReconcileShift}
-                        className="flex items-end gap-3"
-                      >
-                        <div className="flex-1">
-                          <OutlinedTextField
-                            label="Counted physical cash (PKR)"
-                            type="number"
-                            value={countedCashInput}
-                            onChange={setCountedCashInput}
+                  {(() => {
+                    const openShift = cashierShifts.find((s) => s.status === "OPEN");
+                    const closedShifts = cashierShifts.filter((s) => s.status === "CLOSED").slice(0, 5);
+                    return (
+                      <>
+                        <div className="flex items-center justify-between">
+                          <h2 className="text-base font-semibold text-md-on-surface">
+                            Cashier shift &amp; drawer reconciliation
+                          </h2>
+                          <StatusChip
+                            label={openShift ? "Shift OPEN" : "No Shift Open"}
+                            variant={openShift ? "success" : "neutral"}
                           />
                         </div>
-                        <Button type="submit" variant="filled" size="lg">
-                          Reconcile
-                        </Button>
-                      </form>
-                    </div>
-                  ) : (
-                    <form onSubmit={handleOpenShift} className="space-y-4">
-                      <p className="text-xs text-md-on-surface-variant">
-                        No cashier register shift is open yet. Enter an opening cash drawer float to track register sales and Z-closing variance.
-                      </p>
-                      <div className="flex items-end gap-3">
-                        <div className="flex-1">
-                          <OutlinedTextField
-                            label="Opening float (PKR)"
-                            type="number"
-                            value={openingFloatInput}
-                            onChange={setOpeningFloatInput}
-                          />
-                        </div>
-                        <Button type="submit" variant="filled" size="lg">
-                          Open shift
-                        </Button>
-                      </div>
-                    </form>
-                  )}
+
+                        {openShift ? (
+                          <div className="space-y-4">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
+                              <div className="p-3.5 rounded-2xl bg-md-surface-container-low">
+                                <div className="text-xs text-md-on-surface-variant">
+                                  Opening float
+                                </div>
+                                <div className="font-mono font-medium tabular-nums mt-1">
+                                  PKR {(openShift.openingFloatMinor / 100).toLocaleString()}
+                                </div>
+                              </div>
+                              <div className="p-3.5 rounded-2xl bg-md-surface-container-low">
+                                <div className="text-xs text-md-on-surface-variant">
+                                  Cash sales
+                                </div>
+                                <div className="font-mono font-medium tabular-nums mt-1">
+                                  PKR {(openShift.cashSalesMinor / 100).toLocaleString()}
+                                </div>
+                              </div>
+                              <div className="p-3.5 rounded-2xl bg-md-primary-container text-md-on-primary-container">
+                                <div className="text-xs">Expected cash</div>
+                                <div className="font-mono font-semibold tabular-nums mt-1">
+                                  PKR {(openShift.expectedClosingCashMinor / 100).toLocaleString()}
+                                </div>
+                              </div>
+                            </div>
+
+                            {openShift.countedClosingCashMinor !== undefined && (
+                              <div className="p-3.5 rounded-2xl bg-md-surface-container-low flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <span className="text-md-on-surface-variant">
+                                  Last count:{" "}
+                                  <strong className="font-mono text-md-on-surface">
+                                    PKR {(openShift.countedClosingCashMinor / 100).toLocaleString()}
+                                  </strong>
+                                </span>
+                                <StatusChip
+                                  label={`Variance: ${(openShift.varianceMinor || 0) >= 0 ? "+" : ""}PKR ${((openShift.varianceMinor || 0) / 100).toLocaleString()}`}
+                                  variant={
+                                    (openShift.varianceMinor || 0) === 0
+                                      ? "success"
+                                      : "warning"
+                                  }
+                                />
+                              </div>
+                            )}
+
+                            <form
+                              onSubmit={(e) => void handleReconcileShift(e, false)}
+                              className="space-y-3"
+                            >
+                              <OutlinedTextField
+                                label="Counted physical cash (PKR)"
+                                type="number"
+                                value={countedCashInput}
+                                onChange={setCountedCashInput}
+                              />
+                              <div className="flex flex-wrap gap-2">
+                                <Button type="submit" variant="tonal">
+                                  Record count
+                                </Button>
+                                <Button
+                                  type="button"
+                                  variant="filled"
+                                  onClick={(e) => void handleReconcileShift(e, true)}
+                                >
+                                  Close shift (Z-Report)
+                                </Button>
+                              </div>
+                            </form>
+                          </div>
+                        ) : (
+                          <form onSubmit={handleOpenShift} className="space-y-4">
+                            <p className="text-xs text-md-on-surface-variant">
+                              No cashier register shift is open yet. Enter an opening cash drawer float to track register sales and Z-closing variance.
+                            </p>
+                            <div className="flex flex-wrap items-end gap-3">
+                              <div className="flex-1 min-w-[180px]">
+                                <OutlinedTextField
+                                  label="Opening float (PKR)"
+                                  type="number"
+                                  value={openingFloatInput}
+                                  onChange={setOpeningFloatInput}
+                                />
+                              </div>
+                              <Button type="submit" variant="filled" size="lg">
+                                Open shift
+                              </Button>
+                            </div>
+                          </form>
+                        )}
+
+                        {closedShifts.length > 0 && (
+                          <div className="pt-3 border-t border-md-divider space-y-2">
+                            <div className="text-xs font-semibold text-md-on-surface-variant">
+                              Recent closed shifts
+                            </div>
+                            <div className="space-y-1.5">
+                              {closedShifts.map((s) => (
+                                <div
+                                  key={s.id}
+                                  className="flex flex-wrap items-center justify-between gap-2 text-xs px-3 py-2 rounded-xl bg-md-surface-container-low"
+                                >
+                                  <span className="text-md-on-surface-variant">
+                                    {s.closedAt ? new Date(s.closedAt).toLocaleString() : s.openedBy}
+                                  </span>
+                                  <span className="font-mono text-md-on-surface">
+                                    Counted PKR {((s.countedClosingCashMinor ?? 0) / 100).toLocaleString()} (Var:{" "}
+                                    {(s.varianceMinor ?? 0) >= 0 ? "+" : ""}
+                                    PKR {((s.varianceMinor ?? 0) / 100).toLocaleString()})
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </Card>
 
                 {/* Sales Tax Calculator */}
@@ -4876,18 +5115,18 @@ export function AlbarkaMaterial3ERP({
                                     : plan.maxProducts}
                                 </div>
                               </div>
-                              <Button
-                                variant={isCurrent ? "tonal" : "filled"}
-                                size="sm"
-                                disabled={isCurrent}
-                                onClick={() =>
-                                  void handleUpdateSubscriptionPlan(plan.planId)
-                                }
-                              >
-                                {isCurrent
-                                  ? "Current Active Plan"
-                                  : `Switch to ${plan.name}`}
-                              </Button>
+                              {isCurrent ? (
+                                <Button variant="tonal" size="sm" disabled>
+                                  Current Active Plan
+                                </Button>
+                              ) : (
+                                <a
+                                  href={`mailto:billing@stacklyra.com?subject=${encodeURIComponent(`Upgrade workspace ${tenant?.slug || ""} to ${plan.name}`)}`}
+                                  className="inline-flex items-center justify-center h-9 px-4 rounded-full text-xs font-semibold bg-md-surface-container-lowest border border-md-outline-variant text-md-on-surface hover:bg-md-surface-container-high transition-colors"
+                                >
+                                  Contact billing for {plan.name}
+                                </a>
+                              )}
                             </div>
                           );
                         })}
@@ -4906,12 +5145,16 @@ export function AlbarkaMaterial3ERP({
                     </h2>
                     <StatusChip
                       label={
-                        praConfig.praLiveMode && praConfig.posId && praConfig.apiToken
+                        praConfig.praLiveMode &&
+                        praConfig.posId &&
+                        (praConfig.hasApiToken || praConfig.apiToken)
                           ? "Live e-IMS Configured"
                           : "Local Fiscal / Sandbox"
                       }
                       variant={
-                        praConfig.praLiveMode && praConfig.posId && praConfig.apiToken
+                        praConfig.praLiveMode &&
+                        praConfig.posId &&
+                        (praConfig.hasApiToken || praConfig.apiToken)
                           ? "success"
                           : "warning"
                       }
@@ -4920,15 +5163,58 @@ export function AlbarkaMaterial3ERP({
                   <form onSubmit={handleSavePraConfig} className="space-y-4">
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <OutlinedTextField
+                        label="Branch / Outlet Name"
+                        value={praConfig.branchName}
+                        placeholder="e.g. Main Branch, Gulberg"
+                        onChange={(v) => setPraConfig({ ...praConfig, branchName: v })}
+                      />
+                      <OutlinedTextField
                         label="Official PRA POS ID"
                         mono
                         value={praConfig.posId}
                         onChange={(v) => setPraConfig({ ...praConfig, posId: v })}
                       />
                       <OutlinedTextField
+                        label="Business NTN"
+                        mono
+                        value={praConfig.ntn}
+                        placeholder="e.g. 1234567-8"
+                        onChange={(v) => setPraConfig({ ...praConfig, ntn: v })}
+                      />
+                      <OutlinedTextField
+                        label="Sales Tax Registration (STRN / PNTN)"
+                        mono
+                        value={praConfig.strn}
+                        placeholder="e.g. 32-77-8761-123-45"
+                        onChange={(v) => setPraConfig({ ...praConfig, strn: v })}
+                      />
+                      <OutlinedTextField
+                        label="Retail GST Rate (%)"
+                        type="number"
+                        mono
+                        value={praConfig.retailTaxRate}
+                        onChange={(v) =>
+                          setPraConfig({
+                            ...praConfig,
+                            retailTaxRate: Math.max(0, Math.min(100, Number(v) || 0)),
+                          })
+                        }
+                      />
+                      <OutlinedTextField
                         label="PRA API Bearer Token"
+                        type="password"
                         mono
                         value={praConfig.apiToken}
+                        placeholder={
+                          praConfig.hasApiToken
+                            ? "Configured (leave blank to keep)"
+                            : "Enter PRA e-IMS bearer token"
+                        }
+                        helperText={
+                          praConfig.hasApiToken
+                            ? "Stored securely on the server (write-only)."
+                            : undefined
+                        }
                         onChange={(v) =>
                           setPraConfig({ ...praConfig, apiToken: v })
                         }
@@ -4941,6 +5227,16 @@ export function AlbarkaMaterial3ERP({
                           onChange={(v) =>
                             setPraConfig({ ...praConfig, imsEndpointUrl: v })
                           }
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <Switch
+                          checked={Boolean(praConfig.praLiveMode)}
+                          onChange={(checked) =>
+                            setPraConfig({ ...praConfig, praLiveMode: checked })
+                          }
+                          label="Enable PRA Live e-IMS Mode"
+                          helperText="When off, invoices are marked as Sandbox Preview instead of live fiscalized."
                         />
                       </div>
                     </div>

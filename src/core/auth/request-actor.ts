@@ -27,6 +27,12 @@ export async function requireRequestActor(
   if (!found) {
     throw new HttpError(401, "Your session is no longer valid. Sign in again.");
   }
+  if (found.tenant.status === "PAUSED" || found.tenant.status === "DELETED") {
+    throw new HttpError(
+      403,
+      "This workspace is not active. Contact StackLyra support."
+    );
+  }
   if (permission && !hasGranularPermission(found.user.role, permission)) {
     throw new HttpError(
       403,

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { appendAuditLog, DEFAULT_BRANCH_ID } from "@/core/audit";
 import { hasGranularPermission } from "@/core/auth";
 import { nextSequentialNumber } from "@/core/db";
@@ -60,37 +61,90 @@ export const POSService = {
     const usin = nextSequentialNumber(txDb, "USIN", "USIN", year);
 
     const paymentMethod = (body.paymentMethod || "CASH") as PaymentMethod;
+    const validPaymentMethods: PaymentMethod[] = [
+      "CASH",
+      "CARD",
+      "JAZZCASH_EASYPAISA",
+      "SPLIT",
+      "KHATA_CREDIT",
+    ];
+    if (!validPaymentMethods.includes(paymentMethod)) {
+      throw new Error(`Invalid payment method "${String(paymentMethod)}".`);
+    }
+
+    let khataCustomer = null;
     if (paymentMethod === "KHATA_CREDIT") {
       assertTenantFeature(
         txDb.tenant,
         "khata_ledger",
         "Customer Khata Credit Billing"
       );
+      const khataId = typeof body.khataAccountId === "string" ? body.khataAccountId.trim() : "";
+      if (!khataId) {
+        throw new Error("Select a customer Khata account to complete a credit sale.");
+      }
+      khataCustomer = txDb.parties.find(
+        (p) => p.id === khataId && p.tenantId === tenantId && !p.isArchived
+      );
+      if (!khataCustomer) {
+        throw new Error("Customer Khata account not found or archived.");
+      }
+      if (khataCustomer.type !== "CUSTOMER") {
+        throw new Error("Khata credit sales can only be billed to a CUSTOMER account.");
+      }
     }
 
-    // Resolve authoritative prices & taxMode from tenant catalog
+    const rawSplitRatio =
+      typeof body.splitCashRatio === "number" && Number.isFinite(body.splitCashRatio)
+        ? Math.min(1, Math.max(0, body.splitCashRatio))
+        : 0.5;
+
+    // Resolve authoritative prices & taxMode strictly from tenant catalog (never trust client unitPrice/taxMode)
     const appliedRate =
       paymentMethod === "CARD" || paymentMethod === "JAZZCASH_EASYPAISA"
         ? txDb.praConfig.cardTaxRate
+        : paymentMethod === "SPLIT"
+        ? Number(
+            (
+              txDb.praConfig.cashTaxRate * rawSplitRatio +
+              txDb.praConfig.cardTaxRate * (1 - rawSplitRatio)
+            ).toFixed(2)
+          )
         : txDb.praConfig.cashTaxRate;
 
     const snapshottedItems: CartItem[] = rawItems.map((item) => {
-      const qty = Math.max(1, Math.round(Number(item.quantity) || 0));
+      const rawQty = Number(item.quantity);
+      if (!Number.isFinite(rawQty) || rawQty < 1 || !Number.isInteger(rawQty)) {
+        throw new Error(`Invalid quantity for item "${item.name || item.productId}": must be a positive whole number.`);
+      }
       const catalogProd = txDb.products.find(
-        (p) => p.id === item.productId && p.tenantId === tenantId
+        (p) => p.id === item.productId && p.tenantId === tenantId && !p.isArchived
       );
-      const catalogVar = catalogProd?.variants.find((v) => v.id === item.variantId);
-      const authoritativePrice =
-        catalogVar?.price ?? Math.max(0, Number(item.unitPrice) || 0);
-      const authoritativeTaxMode = catalogProd?.taxMode ?? item.taxMode;
+      if (!catalogProd) {
+        throw new Error(`Product "${item.name || item.productId}" is unavailable or archived.`);
+      }
+      const catalogVar = catalogProd.variants.find((v) => v.id === item.variantId);
+      if (!catalogVar) {
+        throw new Error(
+          `Selected size/variant for "${catalogProd.name}" is no longer valid. Refresh the catalog and retry.`
+        );
+      }
+      const authoritativePrice = catalogVar.price;
+      const authoritativeTaxMode = catalogProd.taxMode;
 
       return {
         ...item,
-        quantity: qty,
+        code: catalogProd.code,
+        name: catalogProd.name,
+        nameUrdu: catalogProd.nameUrdu,
+        segment: catalogProd.segment,
+        kitchenStation: catalogProd.kitchenStation,
+        variantName: catalogVar.name,
+        quantity: rawQty,
         unitPrice: authoritativePrice,
         taxMode: authoritativeTaxMode,
         unitCostSnapshot:
-          catalogVar?.costPrice ?? Math.round(authoritativePrice * 0.6),
+          catalogVar.costPrice ?? Math.round(authoritativePrice * 0.6),
         taxRateSnapshot: authoritativeTaxMode === "EXEMPT" ? 0 : appliedRate,
       };
     });
@@ -102,8 +156,45 @@ export const POSService = {
       requestedDiscount,
       txDb.praConfig,
       Boolean(body.serviceCharge && Number(body.serviceCharge) > 0),
-      typeof body.splitCashRatio === "number" ? body.splitCashRatio : 0.5
+      rawSplitRatio
     );
+
+    const grandTotal = serverTaxBreakdown.grandTotal;
+    const grandTotalMinor = toMinorUnits(grandTotal);
+
+    // Enforce customer credit limit before deducting stock or issuing invoice
+    if (paymentMethod === "KHATA_CREDIT" && khataCustomer && khataCustomer.creditLimit > 0) {
+      const currentBalMinor =
+        khataCustomer.currentBalanceMinor !== undefined
+          ? khataCustomer.currentBalanceMinor
+          : toMinorUnits(khataCustomer.currentBalance);
+      const limitMinor = toMinorUnits(khataCustomer.creditLimit);
+      if (currentBalMinor + grandTotalMinor > limitMinor) {
+        throw new Error(
+          `Credit limit exceeded for "${khataCustomer.name}" (Limit: PKR ${khataCustomer.creditLimit.toLocaleString()}, Current balance + bill exceeds limit).`
+        );
+      }
+    }
+
+    // Validate & normalize payment tenders server-side
+    let authoritativeCashPaid = 0;
+    let authoritativeCardPaid = 0;
+    let authoritativeChangeReturned = 0;
+    if (paymentMethod === "CASH") {
+      const rawCash = body.cashPaid === undefined || body.cashPaid === null ? grandTotal : Number(body.cashPaid);
+      if (!Number.isFinite(rawCash) || rawCash < grandTotal) {
+        throw new Error(
+          `Insufficient cash tendered: received PKR ${Number.isFinite(rawCash) ? rawCash : 0}, total is PKR ${grandTotal}.`
+        );
+      }
+      authoritativeCashPaid = rawCash;
+      authoritativeChangeReturned = Math.max(0, Number((rawCash - grandTotal).toFixed(2)));
+    } else if (paymentMethod === "CARD" || paymentMethod === "JAZZCASH_EASYPAISA") {
+      authoritativeCardPaid = grandTotal;
+    } else if (paymentMethod === "SPLIT") {
+      authoritativeCashPaid = Math.round(grandTotal * rawSplitRatio);
+      authoritativeCardPaid = grandTotal - authoritativeCashPaid;
+    }
 
     // Atomic Inventory Deduction
     InventoryService.deductStockAtomic(txDb, snapshottedItems, actor);
@@ -112,7 +203,7 @@ export const POSService = {
       Order,
       "praInvoiceNumber" | "praQrPayload" | "praSyncStatus"
     > = {
-      id: `ord-${Date.now()}`,
+      id: `ord-${crypto.randomUUID()}`,
       tenantId,
       branchId: actor.branchId || DEFAULT_BRANCH_ID,
       idempotencyKey: body.idempotencyKey,
@@ -122,36 +213,44 @@ export const POSService = {
       orderType: body.orderType,
       tableNumber: body.tableNumber,
       waiterName: body.waiterName,
-      customerName: body.customerName || "Walk-in Customer",
+      customerName: khataCustomer?.name || body.customerName || "Walk-in Customer",
       customerPhone: body.customerPhone || "",
       buyerNtnCnic: body.buyerNtnCnic || "",
-      khataAccountId: body.khataAccountId,
+      khataAccountId: khataCustomer?.id,
       items: snapshottedItems,
       discountAmount: serverTaxBreakdown.discountAmount,
       serviceCharge: serverTaxBreakdown.serviceCharge,
       paymentMethod,
-      cashPaid: Math.max(0, Number(body.cashPaid) || 0),
-      cardPaid: Math.max(0, Number(body.cardPaid) || 0),
-      changeReturned: Math.max(0, Number(body.changeReturned) || 0),
+      cashPaid: authoritativeCashPaid,
+      cardPaid: authoritativeCardPaid,
+      changeReturned: authoritativeChangeReturned,
       taxBreakdown: {
         ...serverTaxBreakdown,
-        grandTotalMinor: toMinorUnits(serverTaxBreakdown.grandTotal),
+        grandTotalMinor,
       },
       cashierName: `${actor.name} (${actor.role})`,
     };
 
-    // Verify Double-Entry Accounting Balance for the Sale
-    const grandTotalMinor = toMinorUnits(draftOrder.taxBreakdown.grandTotal);
+    // Verify Double-Entry Accounting Balance for the Sale (Revenue + Tax + Retail COGS)
     const taxMinor = toMinorUnits(draftOrder.taxBreakdown.totalSalesTax);
     const netRevenueMinor = grandTotalMinor - taxMinor;
+    const retailCogsMinor = snapshottedItems
+      .filter((i) => i.segment === "RETAIL")
+      .reduce(
+        (sum, i) => sum + toMinorUnits((i.unitCostSnapshot || 0) * i.quantity),
+        0
+      );
 
     const saleJournalLines: DoubleEntryLine[] = [
       {
         accountCode:
-          draftOrder.paymentMethod === "KHATA_CREDIT"
-            ? "1200-AR-KHATA"
+          draftOrder.paymentMethod === "KHATA_CREDIT" && khataCustomer
+            ? `PARTY:${khataCustomer.id}`
             : "1010-CASH-CARD-DRAWER",
-        accountName: "POS Settlement Asset",
+        accountName:
+          draftOrder.paymentMethod === "KHATA_CREDIT" && khataCustomer
+            ? khataCustomer.name
+            : "POS Settlement Asset",
         debitMinor: grandTotalMinor,
         creditMinor: 0,
       },
@@ -161,12 +260,32 @@ export const POSService = {
         debitMinor: 0,
         creditMinor: netRevenueMinor,
       },
-      {
-        accountCode: "2210-PRA-GST-PAYABLE",
-        accountName: "Punjab Revenue Authority GST Payable",
-        debitMinor: 0,
-        creditMinor: taxMinor,
-      },
+      ...(taxMinor > 0
+        ? [
+            {
+              accountCode: "2210-PRA-GST-PAYABLE",
+              accountName: "Punjab Revenue Authority GST Payable",
+              debitMinor: 0,
+              creditMinor: taxMinor,
+            },
+          ]
+        : []),
+      ...(retailCogsMinor > 0
+        ? [
+            {
+              accountCode: "5010-COGS",
+              accountName: "Cost of Goods Sold (Retail)",
+              debitMinor: retailCogsMinor,
+              creditMinor: 0,
+            },
+            {
+              accountCode: "1300-INVENTORY",
+              accountName: "Merchandise Inventory",
+              debitMinor: 0,
+              creditMinor: retailCogsMinor,
+            },
+          ]
+        : []),
     ];
     assertBalancedJournal(saleJournalLines);
 
@@ -182,8 +301,9 @@ export const POSService = {
       ...draftOrder,
       praInvoiceNumber: fiscalResult.praInvoiceNumber,
       praQrPayload: fiscalResult.praQrPayload,
-      praSyncStatus: "SYNCED",
+      praSyncStatus: fiscalResult.praSyncStatus,
       praResponseCode: fiscalResult.responseCode,
+      journalLines: saleJournalLines,
     };
 
     if (draftOrder.paymentMethod === "KHATA_CREDIT" && draftOrder.khataAccountId) {
@@ -197,28 +317,65 @@ export const POSService = {
           paymentMode: "CREDIT_INVOICE",
           customVoucherNo: invoiceNumber,
           relatedOrderId: newOrder.id,
+          customJournalLines: saleJournalLines,
         },
         actor
       );
+    } else if (grandTotalMinor > 0) {
+      // Persist balanced POS cash/card/split GL journal entry to the immutable ledger
+      txDb.ledger = [
+        {
+          id: `led-${crypto.randomUUID()}`,
+          tenantId,
+          branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          createdAt,
+          partyId: "GL-POS-SALES",
+          partyName: "POS Sales Register",
+          partyType: "CUSTOMER",
+          voucherNo: invoiceNumber,
+          description: `POS Sale ${invoiceNumber} (${draftOrder.paymentMethod}) — ${draftOrder.items.length} item(s)`,
+          paymentMode:
+            draftOrder.paymentMethod === "CARD" ||
+            draftOrder.paymentMethod === "JAZZCASH_EASYPAISA"
+              ? "BANK_TRANSFER"
+              : "CASH",
+          debit: draftOrder.taxBreakdown.grandTotal,
+          credit: 0,
+          balanceAfter: 0,
+          debitMinor: grandTotalMinor,
+          creditMinor: 0,
+          balanceAfterMinor: 0,
+          journalLines: saleJournalLines,
+          relatedOrderId: newOrder.id,
+          isImmutable: true,
+        },
+        ...(txDb.ledger || []),
+      ];
     }
 
     if (txDb.cashierShifts && txDb.cashierShifts.length > 0) {
-      const netCashCollectedMinor = toMinorUnits(
-        Math.max(0, draftOrder.cashPaid - draftOrder.changeReturned)
+      const actorBranch = actor.branchId || DEFAULT_BRANCH_ID;
+      const openShiftIdx = txDb.cashierShifts.findIndex(
+        (s) => s.status === "OPEN" && (!s.branchId || s.branchId === actorBranch)
       );
-      const cardCollectedMinor = toMinorUnits(draftOrder.cardPaid);
-      const currentShift = txDb.cashierShifts[0];
+      if (openShiftIdx !== -1) {
+        const netCashCollectedMinor = toMinorUnits(
+          Math.max(0, draftOrder.cashPaid - draftOrder.changeReturned)
+        );
+        const cardCollectedMinor = toMinorUnits(draftOrder.cardPaid);
+        const currentShift = txDb.cashierShifts[openShiftIdx];
 
-      txDb.cashierShifts[0] = {
-        ...currentShift,
-        cashSalesMinor: currentShift.cashSalesMinor + netCashCollectedMinor,
-        cardSalesMinor: currentShift.cardSalesMinor + cardCollectedMinor,
-        expectedClosingCashMinor:
-          currentShift.openingFloatMinor +
-          currentShift.cashSalesMinor +
-          netCashCollectedMinor -
-          currentShift.pettyCashPayoutsMinor,
-      };
+        txDb.cashierShifts[openShiftIdx] = {
+          ...currentShift,
+          cashSalesMinor: currentShift.cashSalesMinor + netCashCollectedMinor,
+          cardSalesMinor: currentShift.cardSalesMinor + cardCollectedMinor,
+          expectedClosingCashMinor:
+            currentShift.openingFloatMinor +
+            currentShift.cashSalesMinor +
+            netCashCollectedMinor -
+            currentShift.pettyCashPayoutsMinor,
+        };
+      }
     }
 
     txDb.orders = [newOrder, ...txDb.orders];

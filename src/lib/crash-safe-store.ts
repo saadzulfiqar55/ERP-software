@@ -15,8 +15,11 @@ export const POS_DRAFT_KEY = "stacklyra_pos_draft_v1";
 export const INVOICE_DRAFT_KEY = "stacklyra_invoice_draft_v1";
 
 export function getTenantScopedKey(baseKey: string, tenantId?: string | null): string {
-  const cleanTenant = (tenantId || "ten-stacklyra")
-    .trim()
+  const raw = typeof tenantId === "string" ? tenantId.trim() : "";
+  if (!raw) {
+    return `${baseKey}::__unscoped__`;
+  }
+  const cleanTenant = raw
     .toLowerCase()
     .replace(/[^a-z0-9_-]/g, "_");
   return `${baseKey}::${cleanTenant}`;
@@ -123,23 +126,21 @@ async function idbGetKv<T>(key: string): Promise<T | null> {
 
 async function idbSyncOutbox(
   items: QueuedMutation[],
-  tenantId?: string | null
+  tenantId: string
 ): Promise<void> {
-  const db = await openCrashSafeIdb();
-  if (!db) return;
   const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tenantId);
   await idbPutKv(scopedKey, items);
 }
 
 async function idbListOutbox(
-  tenantId?: string | null
-): Promise<QueuedMutation[]> {
+  tenantId: string
+): Promise<QueuedMutation[] | null> {
   const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tenantId);
   const rows = await idbGetKv<QueuedMutation[]>(scopedKey);
   if (Array.isArray(rows)) {
     return [...rows].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   }
-  return [];
+  return null;
 }
 
 export function readSyncJson<T>(key: string): T | null {
@@ -169,6 +170,18 @@ export function clearDurableSnapshot(key: string): void {
   void idbPutKv(key, null);
 }
 
+/**
+ * Clears cached workspace snapshots and unsaved form drafts for a tenant on sign-out,
+ * preventing sensitive business records or settings from persisting on shared terminals.
+ */
+export function clearTenantCrashStore(tenantId?: string | null): void {
+  const tid = typeof tenantId === "string" ? tenantId.trim() : "";
+  if (!tid) return;
+  clearDurableSnapshot(getTenantScopedKey(WORKSPACE_CACHE_KEY, tid));
+  clearDurableSnapshot(getTenantScopedKey(POS_DRAFT_KEY, tid));
+  clearDurableSnapshot(getTenantScopedKey(INVOICE_DRAFT_KEY, tid));
+}
+
 export async function readDurableSnapshotAsync<T>(key: string): Promise<T | null> {
   const idbVal = await idbGetKv<T>(key);
   if (idbVal !== null && idbVal !== undefined) return idbVal;
@@ -179,21 +192,26 @@ export function writeDurableOutbox(
   items: QueuedMutation[],
   tenantId?: string | null
 ): void {
-  const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tenantId);
+  const tid = typeof tenantId === "string" ? tenantId.trim() : "";
+  if (!tid) return;
+  const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tid);
   try {
     localStorage.setItem(scopedKey, JSON.stringify(items));
   } catch {
     // Fallback to IndexedDB
   }
-  void idbSyncOutbox(items, tenantId);
+  void idbSyncOutbox(items, tid);
 }
 
 export async function readDurableOutboxAsync(
   tenantId?: string | null
 ): Promise<QueuedMutation[]> {
-  const idbItems = await idbListOutbox(tenantId);
-  if (idbItems.length > 0) return idbItems;
-  const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tenantId);
+  const tid = typeof tenantId === "string" ? tenantId.trim() : "";
+  if (!tid) return [];
+  const idbItems = await idbListOutbox(tid);
+  // Distinguish an explicit empty array in IDB (queue cleared) from null (not yet written)
+  if (idbItems !== null) return idbItems;
+  const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tid);
   const lsItems = readSyncJson<QueuedMutation[]>(scopedKey);
   return Array.isArray(lsItems) ? lsItems : [];
 }

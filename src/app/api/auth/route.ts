@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { mapDataLayerError, withTransaction } from "@/core/db";
 import { cookies } from "next/headers";
@@ -13,6 +14,8 @@ import { sanitizeNoSqlPayload } from "@/core/validation";
 import { findUserAcrossTenantsAsync, readTenantAuthView } from "@/lib/db";
 import { signJwt } from "@/lib/auth-jwt";
 import {
+  assertTenantMutationOrigin,
+  buildClearCookieOptions,
   buildSessionCookieOptions,
   STACKLYRA_CONFIG,
 } from "@/lib/config";
@@ -108,6 +111,19 @@ async function handleGet() {
   const { token, decoded } = verified;
   const tenantId = decoded.tid || DEFAULT_TENANT_ID;
   const db = await readTenantAuthView(tenantId);
+  if (db.tenant.status === "PAUSED" || db.tenant.status === "DELETED") {
+    return NextResponse.json(
+      {
+        authenticated: false,
+        user: null,
+        tenant: null,
+        activeSession: null,
+        sessionAuditLogs: [],
+        error: "This workspace is not active. Contact StackLyra support.",
+      },
+      { status: 403 }
+    );
+  }
   const user = db.users.find((u) => u.id === decoded.sub) || null;
 
   if (!user) {
@@ -119,6 +135,11 @@ async function handleGet() {
       sessionAuditLogs: [],
     });
   }
+
+  const visibleSessionLogs =
+    user.role === "ADMIN"
+      ? db.sessionAuditLogs
+      : (db.sessionAuditLogs || []).filter((l) => l.userId === user.id);
 
   const sessionView: ActiveSession = {
     sessionId: decoded.sid,
@@ -145,12 +166,15 @@ async function handleGet() {
     tenant: db.tenant,
     decodedJwt: decoded,
     activeSession: sessionView,
-    sessionAuditLogs: db.sessionAuditLogs,
+    sessionAuditLogs: visibleSessionLogs,
   });
 }
 
 export async function POST(request: Request) {
   try {
+    const originBlocked = assertTenantMutationOrigin(request);
+    if (originBlocked) return originBlocked;
+
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
     const cookieStore = await cookies();
@@ -185,14 +209,14 @@ export async function POST(request: Request) {
 
         if (actor) {
           const logEntry: SessionAuditLog = {
-            id: `audit-${Date.now()}`,
+            id: `audit-${crypto.randomUUID()}`,
             tenantId: db.tenant.id,
             timestamp: new Date().toISOString(),
             event: "LOGOUT",
             userId: actor.id,
             userName: actor.name,
             userRole: actor.role,
-            details: `Session ${decoded.sid} signed out cleanly from workspace "${db.tenant.slug}".`,
+            details: `Signed out cleanly from workspace "${db.tenant.slug}".`,
           };
           await withTransaction(
             (txDb) => {
@@ -208,8 +232,9 @@ export async function POST(request: Request) {
         }
       }
 
-      cookieStore.delete(STACKLYRA_CONFIG.cookieName);
-      cookieStore.delete(STACKLYRA_CONFIG.legacyCookieName);
+      const clearOpts = buildClearCookieOptions();
+      cookieStore.set(STACKLYRA_CONFIG.cookieName, "", clearOpts);
+      cookieStore.set(STACKLYRA_CONFIG.legacyCookieName, "", clearOpts);
       return NextResponse.json({
         authenticated: false,
         activeSession: null,
@@ -228,6 +253,16 @@ export async function POST(request: Request) {
       }
       const { decoded } = verified;
       const db = await readTenantAuthView(decoded.tid || DEFAULT_TENANT_ID);
+      if (db.tenant.status === "PAUSED" || db.tenant.status === "DELETED") {
+        await revokeTenantSession(decoded.sid, "WORKSPACE_INACTIVE").catch(() => undefined);
+        const clearOpts = buildClearCookieOptions();
+        cookieStore.set(STACKLYRA_CONFIG.cookieName, "", clearOpts);
+        cookieStore.set(STACKLYRA_CONFIG.legacyCookieName, "", clearOpts);
+        return NextResponse.json(
+          { error: "This workspace is not active. Contact StackLyra support." },
+          { status: 403 }
+        );
+      }
       const user = db.users.find((u) => u.id === decoded.sub);
       if (!user) {
         return NextResponse.json({ error: "User not found" }, { status: 404 });
@@ -277,14 +312,14 @@ export async function POST(request: Request) {
       };
 
       const logEntry: SessionAuditLog = {
-        id: `audit-${Date.now()}`,
+        id: `audit-${crypto.randomUUID()}`,
         tenantId: db.tenant.id,
         timestamp: new Date().toISOString(),
         event: "TOKEN_REFRESH",
         userId: user.id,
         userName: user.name,
         userRole: user.role,
-        details: `Refreshed HS256 JWT token (${sessionId}) for +12h shift.`,
+        details: `Refreshed HS256 JWT token for +12h shift.`,
       };
 
       await withTransaction(
@@ -302,13 +337,17 @@ export async function POST(request: Request) {
         buildSessionCookieOptions(12 * 60 * 60)
       );
 
+      const nextLogs = [logEntry, ...db.sessionAuditLogs].slice(0, 30);
       return NextResponse.json({
         authenticated: true,
         user: sanitizeUserForClient(user, user),
         tenant: db.tenant,
         decodedJwt: fullPayload,
         activeSession: updatedSession,
-        sessionAuditLogs: [logEntry, ...db.sessionAuditLogs].slice(0, 30),
+        sessionAuditLogs:
+          user.role === "ADMIN"
+            ? nextLogs
+            : nextLogs.filter((l) => l.userId === user.id),
       });
     }
 
@@ -323,7 +362,7 @@ export async function POST(request: Request) {
         : "";
     const providedPassword =
       typeof body.password === "string" ? body.password : "";
-    if (!requestedSlug || !identifier || !providedPassword) {
+    if (!requestedSlug || !identifier || !providedPassword || providedPassword.length > 200) {
       return NextResponse.json(
         { error: "Enter your workspace ID, username and password." },
         { status: 400 }
@@ -493,14 +532,14 @@ export async function POST(request: Request) {
     };
 
     const auditEntry: SessionAuditLog = {
-      id: `audit-${Date.now()}`,
+      id: `audit-${crypto.randomUUID()}`,
       tenantId: resolvedTenant.id,
       timestamp: new Date().toISOString(),
       event: "LOGIN_SUCCESS",
       userId: targetUser.id,
       userName: targetUser.name,
       userRole: targetUser.role,
-      details: `Signed in to workspace "${resolvedTenant.slug}" via ${authMethod} (Session ${sessionId}).`,
+      details: `Signed in to workspace "${resolvedTenant.slug}" via ${authMethod}.`,
     };
 
     // Successful sign-in: reset the lockout counter, upgrade a legacy plaintext PIN to a
@@ -530,13 +569,17 @@ export async function POST(request: Request) {
       buildSessionCookieOptions(8 * 60 * 60)
     );
 
+    const nextLogs = [auditEntry, ...db.sessionAuditLogs].slice(0, 30);
     return NextResponse.json({
       authenticated: true,
       user: sanitizeUserForClient(targetUser, targetUser),
       tenant: resolvedTenant,
       decodedJwt: fullPayload,
       activeSession: newSession,
-      sessionAuditLogs: [auditEntry, ...db.sessionAuditLogs].slice(0, 30),
+      sessionAuditLogs:
+        targetUser.role === "ADMIN"
+          ? nextLogs
+          : nextLogs.filter((l) => l.userId === targetUser.id),
     });
   } catch (err) {
     const dataLayer = mapDataLayerError(err);

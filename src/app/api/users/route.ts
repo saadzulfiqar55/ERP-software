@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
+import { assertTenantMutationOrigin } from "@/lib/config";
 import { appendAuditLog, DEFAULT_BRANCH_ID, DEFAULT_TENANT_ID } from "@/core/audit";
 import { countActiveSessionsByUser, revokeUserSessions } from "@/core/auth/sessions";
 import { readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
@@ -51,6 +53,9 @@ export async function GET() {
 
 export async function POST(request: Request) {
   try {
+    const originBlocked = assertTenantMutationOrigin(request);
+    if (originBlocked) return originBlocked;
+
     const sessionTenantId = await resolveAuthenticatedTenantId();
     if (!sessionTenantId) {
       return NextResponse.json(
@@ -73,6 +78,10 @@ export async function POST(request: Request) {
         // Upgrade any legacy plaintext staff PINs in this workspace to scrypt hashes.
         migrateLegacyPins(txDb.users);
 
+        const isWorkspaceOwner = (u: UserProfile) =>
+          u.membershipRole === "OWNER" || u.id === txDb.tenant.ownerUserId;
+        const actorIsOwner = isWorkspaceOwner(actor);
+
         if (action === "RESET_PIN") {
           const targetId = String(body.userId || "").trim();
           const target = txDb.users.find(
@@ -80,6 +89,9 @@ export async function POST(request: Request) {
           );
           if (!target) {
             throw new Error("Profile not found in this workspace.");
+          }
+          if (isWorkspaceOwner(target) && !actorIsOwner) {
+            throw new Error("RBAC Access Denied: Only the workspace owner can modify the owner account.");
           }
           if (target.role === "ADMIN" || target.authType === "PASSWORD") {
             throw new Error("Password profiles do not use a PIN.");
@@ -124,9 +136,12 @@ export async function POST(request: Request) {
           if (target.id === actor.id) {
             throw new Error("Change your own password under Settings.");
           }
+          if (isWorkspaceOwner(target) && !actorIsOwner) {
+            throw new Error("RBAC Access Denied: Only the workspace owner can reset the owner password.");
+          }
           const newPassword = String(body.password || "");
-          if (newPassword.length < 8) {
-            throw new Error("Password must be at least 8 characters.");
+          if (newPassword.length < 8 || newPassword.length > 200) {
+            throw new Error("Password must be between 8 and 200 characters.");
           }
           txDb.users = txDb.users.map((u) =>
             u.id === targetId
@@ -163,6 +178,9 @@ export async function POST(request: Request) {
           );
           if (!target) {
             throw new Error("Profile not found in this workspace.");
+          }
+          if (isWorkspaceOwner(target) && !actorIsOwner) {
+            throw new Error("RBAC Access Denied: Only the workspace owner can sign out the owner account.");
           }
           appendAuditLog(txDb, {
             tenantId,
@@ -208,9 +226,12 @@ export async function POST(request: Request) {
         if (action === "CHANGE_PASSWORD") {
           const currentPassword = String(body.currentPassword || "");
           const newPassword = String(body.newPassword || "");
-          if (newPassword.length < 8) {
+          if (currentPassword.length > 200) {
+            throw new Error("Current password is incorrect.");
+          }
+          if (newPassword.length < 8 || newPassword.length > 200) {
             throw new Error(
-              "New Super Admin password must be at least 8 characters."
+              "New password must be between 8 and 200 characters."
             );
           }
 
@@ -270,6 +291,11 @@ export async function POST(request: Request) {
           if (target.id === actor.id) {
             throw new Error(
               "You cannot delete your own active session profile."
+            );
+          }
+          if (isWorkspaceOwner(target)) {
+            throw new Error(
+              "RBAC Access Denied: The workspace owner account cannot be deleted."
             );
           }
           if (target.role === "ADMIN") {
@@ -343,8 +369,8 @@ export async function POST(request: Request) {
         if (!username) {
           throw new Error("Choose a username for this person (they'll use it to sign in).");
         }
-        if (password.length < 8) {
-          throw new Error("Password must be at least 8 characters.");
+        if (password.length < 8 || password.length > 200) {
+          throw new Error("Password must be between 8 and 200 characters.");
         }
 
         if (
@@ -370,7 +396,7 @@ export async function POST(request: Request) {
           );
         }
         const created: UserProfile = {
-          id: `user-${role.toLowerCase()}-${Date.now()}`,
+          id: `user-${role.toLowerCase()}-${crypto.randomUUID()}`,
           tenantId,
           tenantSlug: txDb.tenant.slug,
           branchId: DEFAULT_BRANCH_ID,
@@ -454,8 +480,12 @@ export async function POST(request: Request) {
       );
     }
 
+    // Strip raw DB actor (contains passwordHash) before serializing response (P0-2).
+    const { actor: _omitActor, ...publicResult } = result as Record<string, unknown>;
+    void _omitActor;
+
     return NextResponse.json({
-      ...result,
+      ...publicResult,
       signedOutSessions,
       users: db.users.map((u) => sanitizeUserForClient(u, actorRef)),
       sessionCounts: await countActiveSessionsByUser(sessionTenantId),

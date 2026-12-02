@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { appendAuditLog, DEFAULT_BRANCH_ID } from "@/core/audit";
-import { assertActorPermission } from "@/core/auth";
+import { assertActorPermission, resolveAuthenticatedTenantId } from "@/core/auth";
+import { assertTenantMutationOrigin } from "@/lib/config";
 import { mapDataLayerError, withTransaction } from "@/core/db";
 import {
   assertTenantFeature,
@@ -15,10 +16,12 @@ import {
   parseProductImport,
   parseStockImport,
 } from "@/modules/inventory/bulk-import";
+import { normalizeProductVariants } from "@/modules/inventory/inventory.service";
 
 export const dynamic = "force-dynamic";
 
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
+const MAX_STOCK_MONITOR_ITEMS = 5000;
 
 interface ImportOutcome {
   created: number;
@@ -44,6 +47,17 @@ const rid = (prefix: string, i: number) =>
  */
 export async function POST(request: Request) {
   try {
+    const originBlocked = assertTenantMutationOrigin(request);
+    if (originBlocked) return originBlocked;
+
+    const sessionTenantId = await resolveAuthenticatedTenantId();
+    if (!sessionTenantId) {
+      return NextResponse.json(
+        { error: "Authentication required: Sign in with an active workspace profile." },
+        { status: 401 }
+      );
+    }
+
     const body = (await request.json().catch(() => null)) as {
       kind?: string;
       text?: unknown;
@@ -62,6 +76,25 @@ export async function POST(request: Request) {
     const text = body.text;
     const updateExisting = body.updateExisting !== false;
     const kind = body.kind;
+    const defaultSegment = body.defaultSegment === "RETAIL" ? "RETAIL" : "RESTAURANT";
+
+    // Parse CSV before acquiring the Postgres tenant advisory lock to minimize lock duration.
+    const parsedStock = kind === "stock" ? parseStockImport(text) : null;
+    const parsedProducts =
+      kind === "products" ? parseProductImport(text, { segment: defaultSegment }) : null;
+
+    if (parsedStock && parsedStock.errors.length) {
+      return NextResponse.json(
+        { created: 0, updated: 0, skipped: 0, errors: parsedStock.errors, warnings: parsedStock.warnings },
+        { status: 400 }
+      );
+    }
+    if (parsedProducts && parsedProducts.errors.length) {
+      return NextResponse.json(
+        { created: 0, updated: 0, skipped: 0, errors: parsedProducts.errors, warnings: parsedProducts.warnings },
+        { status: 400 }
+      );
+    }
 
     const { result } = await withTransaction<ImportOutcome>(
       async (txDb) => {
@@ -70,16 +103,12 @@ export async function POST(request: Request) {
         const tenantId = txDb.tenant.id;
         const now = new Date().toISOString();
 
-        if (kind === "stock") {
+        if (kind === "stock" && parsedStock) {
           assertTenantFeature(txDb.tenant, "material_stock", "Material Stock Tracking");
-          const parsed = parseStockImport(text);
-          if (parsed.errors.length) {
-            return { created: 0, updated: 0, skipped: 0, errors: parsed.errors, warnings: parsed.warnings };
-          }
           const current = [...(txDb.stockMonitor || [])];
           let created = 0, updated = 0, skipped = 0;
           const fresh: StockLevelMonitorItem[] = [];
-          parsed.rows.forEach((row, i) => {
+          parsedStock.rows.forEach((row, i) => {
             const idx = current.findIndex((s) =>
               row.sku
                 ? s.sku.toLowerCase() === row.sku.toLowerCase()
@@ -107,6 +136,11 @@ export async function POST(request: Request) {
               created++;
             }
           });
+          if (current.length + fresh.length > MAX_STOCK_MONITOR_ITEMS) {
+            throw new Error(
+              `Material stock limit reached (max ${MAX_STOCK_MONITOR_ITEMS} items per workspace).`
+            );
+          }
           txDb.stockMonitor = [...fresh, ...current];
           appendAuditLog(txDb, {
             tenantId,
@@ -119,15 +153,11 @@ export async function POST(request: Request) {
             entityId: `import-${Date.now()}`,
             summary: `Bulk-imported material stock: ${created} added, ${updated} updated, ${skipped} skipped.`,
           });
-          return { created, updated, skipped, errors: [], warnings: parsed.warnings, stockMonitor: txDb.stockMonitor };
+          return { created, updated, skipped, errors: [], warnings: parsedStock.warnings, stockMonitor: txDb.stockMonitor };
         }
 
         assertTenantFeature(txDb.tenant, "inventory_catalog", "Inventory & Menu Catalog");
-        const defaultSegment = body.defaultSegment === "RETAIL" ? "RETAIL" : "RESTAURANT";
-        const parsed = parseProductImport(text, { segment: defaultSegment });
-        if (parsed.errors.length) {
-          return { created: 0, updated: 0, skipped: 0, errors: parsed.errors, warnings: parsed.warnings };
-        }
+        const parsed = parsedProducts!;
 
         const products = [...txDb.products];
         const active = products.filter((p) => !p.isArchived);
@@ -138,7 +168,11 @@ export async function POST(request: Request) {
               (code ? p.code.toLowerCase() === code.toLowerCase() : p.name.toLowerCase() === name.toLowerCase())
           );
 
+        // Seed usedCodes with both existing DB codes AND explicit codes declared later in this CSV
         const usedCodes = new Set(active.map((p) => p.code.toLowerCase()));
+        for (const r of parsed.rows) {
+          if (r.code) usedCodes.add(r.code.toLowerCase());
+        }
         let nextCode = 101 + active.length;
         const allocateCode = () => {
           while (usedCodes.has(String(nextCode))) nextCode++;
@@ -153,6 +187,18 @@ export async function POST(request: Request) {
           if (idx >= 0) {
             if (!updateExisting) { skipped++; return; }
             const prev = products[idx];
+            const mappedVariants = normalizeProductVariants(
+              row.variants.map((v, vi) => {
+                const match = prev.variants.find((pv) => pv.name.toLowerCase() === v.name.toLowerCase());
+                return {
+                  id: match?.id || `v-${Date.now().toString(36)}-${i}-${vi}`,
+                  name: v.name,
+                  price: v.price,
+                  costPrice: v.costPrice,
+                  ...(v.stockQty !== undefined ? { stockQty: v.stockQty } : match?.stockQty !== undefined ? { stockQty: match.stockQty } : {}),
+                };
+              })
+            );
             products[idx] = {
               ...prev,
               name: row.name,
@@ -165,17 +211,23 @@ export async function POST(request: Request) {
               unit: row.unit,
               barcode: row.barcode || prev.barcode,
               imageUrl: row.imageUrl || prev.imageUrl,
-              popular: row.popular || prev.popular,
+              popular: row.popular,
               // Keep variant ids stable where the name matches so open carts still resolve.
-              variants: row.variants.map((v, vi) => {
-                const match = prev.variants.find((pv) => pv.name.toLowerCase() === v.name.toLowerCase());
-                return { id: match?.id || `v-${Date.now().toString(36)}-${i}-${vi}`, name: v.name, price: v.price, costPrice: v.costPrice };
-              }),
+              variants: mappedVariants,
             };
             updated++;
           } else {
             const code = row.code || allocateCode();
             usedCodes.add(code.toLowerCase());
+            const mappedVariants = normalizeProductVariants(
+              row.variants.map((v, vi) => ({
+                id: `v-${Date.now().toString(36)}-${i}-${vi}`,
+                name: v.name,
+                price: v.price,
+                costPrice: v.costPrice,
+                ...(v.stockQty !== undefined ? { stockQty: v.stockQty } : {}),
+              }))
+            );
             fresh.push({
               id: rid("prod", i),
               tenantId,
@@ -193,12 +245,7 @@ export async function POST(request: Request) {
               imageUrl: row.imageUrl || undefined,
               popular: row.popular || undefined,
               isArchived: false,
-              variants: row.variants.map((v, vi) => ({
-                id: `v-${Date.now().toString(36)}-${i}-${vi}`,
-                name: v.name,
-                price: v.price,
-                costPrice: v.costPrice,
-              })),
+              variants: mappedVariants,
             });
             created++;
           }

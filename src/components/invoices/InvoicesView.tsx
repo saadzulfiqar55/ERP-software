@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   clearDurableSnapshot,
+  getTenantScopedKey,
   INVOICE_DRAFT_KEY,
   readSyncJson,
   SYNC_QUEUE_KEY,
@@ -26,6 +27,7 @@ import {
   Checkbox,
   CompactField,
   CompactSelect,
+  Dialog,
   EmptyState,
   FilterChip,
   mapInvoiceStatusToChipVariant,
@@ -48,6 +50,7 @@ import { PartyAccount, Product } from "@/lib/types";
 
 interface InvoicesViewProps {
   initialMode?: "LIST" | "NEW";
+  tenantId?: string;
   parties: PartyAccount[];
   products: Product[];
   invoices?: ERPInvoice[];
@@ -58,6 +61,7 @@ interface InvoicesViewProps {
 
 export default function InvoicesView({
   initialMode = "LIST",
+  tenantId,
   parties,
   products,
   invoices: controlledInvoices,
@@ -65,6 +69,12 @@ export default function InvoicesView({
   canDeleteInvoices = false,
   onShowSnackbar,
 }: InvoicesViewProps) {
+  const scopedInvoiceDraftKey = tenantId
+    ? getTenantScopedKey(INVOICE_DRAFT_KEY, tenantId)
+    : null;
+  const scopedSyncQueueKey = tenantId
+    ? getTenantScopedKey(SYNC_QUEUE_KEY, tenantId)
+    : null;
   const [viewMode, setViewMode] = useState<"LIST" | "NEW">(initialMode);
   const [internalInvoices, setInternalInvoices] =
     useState<ERPInvoice[]>([]);
@@ -74,6 +84,7 @@ export default function InvoicesView({
   // List Filter & Pagination State
   const [statusFilter, setStatusFilter] = useState<"ALL" | InvoiceStatus>("ALL");
   const [customerFilter, setCustomerFilter] = useState<string>("ALL");
+  const [dateWindow, setDateWindow] = useState<"ALL" | "30" | "90">("ALL");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [openMenuId, setOpenMenuId] = useState<string | null>(null);
   const [voidConfirmInvoice, setVoidConfirmInvoice] =
@@ -97,27 +108,35 @@ export default function InvoicesView({
       if (data.erpInvoices) {
         setInvoices(data.erpInvoices);
       }
-      if (payload.action === "CREATE") {
-        clearDurableSnapshot(INVOICE_DRAFT_KEY);
+      if (payload.action === "CREATE" && scopedInvoiceDraftKey) {
+        clearDurableSnapshot(scopedInvoiceDraftKey);
       }
       onShowSnackbar(successMsg);
       return true;
     } catch {
-      const existingQueue = readSyncJson<QueuedMutation[]>(SYNC_QUEUE_KEY) || [];
-      writeDurableOutbox([
-        ...existingQueue,
-        {
-          id: `q-inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          url: "/api/invoices",
-          method: "POST",
-          payload,
-          createdAt: new Date().toISOString(),
-          label: `Invoice ${String(payload.action || "UPDATE")}`,
-        },
-      ]);
+      if (!tenantId || !scopedSyncQueueKey) {
+        onShowSnackbar("Offline — reconnect to save invoice changes.");
+        return false;
+      }
+      const existingQueue = readSyncJson<QueuedMutation[]>(scopedSyncQueueKey) || [];
+      writeDurableOutbox(
+        [
+          ...existingQueue,
+          {
+            id: `q-inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            tenantId,
+            url: "/api/invoices",
+            method: "POST",
+            payload,
+            createdAt: new Date().toISOString(),
+            label: `Invoice ${String(payload.action || "UPDATE")}`,
+          },
+        ],
+        tenantId
+      );
       if (payload.action === "CREATE" && payload.invoice) {
         setInvoices((prev) => [payload.invoice as ERPInvoice, ...prev]);
-        clearDurableSnapshot(INVOICE_DRAFT_KEY);
+        if (scopedInvoiceDraftKey) clearDurableSnapshot(scopedInvoiceDraftKey);
       }
       onShowSnackbar("Offline — invoice saved locally & queued for cloud sync.");
       return true;
@@ -165,68 +184,142 @@ export default function InvoicesView({
     },
   ]);
 
-  // Restore any unfinished invoice draft after a crash / turnoff
+  // Restore any unfinished invoice draft after a crash / turnoff (strictly scoped by tenantId)
   useEffect(() => {
-    if (viewMode !== "NEW") return;
+    if (viewMode !== "NEW" || !scopedInvoiceDraftKey) return;
     const saved = readSyncJson<{
       customerName?: string;
       billingEmail?: string;
       issueDate?: string;
       lineItems?: ERPInvoiceLineItem[];
-    }>(INVOICE_DRAFT_KEY);
+    }>(scopedInvoiceDraftKey);
     if (saved && saved.lineItems && saved.lineItems.some((l) => l.description.trim())) {
       if (saved.customerName) setCustomerName(saved.customerName);
       if (saved.billingEmail) setBillingEmail(saved.billingEmail);
       if (saved.issueDate) setIssueDate(saved.issueDate);
       setLineItems(saved.lineItems);
     }
-  }, [viewMode]);
+  }, [viewMode, scopedInvoiceDraftKey]);
 
   useEffect(() => {
-    if (viewMode !== "NEW") return;
+    if (viewMode !== "NEW" || !scopedInvoiceDraftKey) return;
     const hasContent =
       Boolean(customerName.trim()) ||
       lineItems.some((l) => l.description.trim() || l.unitPriceMinor > 0);
     if (!hasContent) {
-      clearDurableSnapshot(INVOICE_DRAFT_KEY);
+      clearDurableSnapshot(scopedInvoiceDraftKey);
       return;
     }
-    writeDurableSnapshot(INVOICE_DRAFT_KEY, {
+    writeDurableSnapshot(scopedInvoiceDraftKey, {
       customerName,
       billingEmail,
       issueDate,
       lineItems,
       updatedAt: new Date().toISOString(),
     });
-  }, [viewMode, customerName, billingEmail, issueDate, lineItems]);
+  }, [viewMode, scopedInvoiceDraftKey, customerName, billingEmail, issueDate, lineItems]);
 
-  // Summary Tile Totals (in minor units)
+  // Summary Tile Totals (in minor units, strictly separated by currency; "Paid this month" = current YYYY-MM)
   const summaryStats = useMemo(() => {
+    const currentYearMonth = new Date().toISOString().slice(0, 7);
     const draft = invoices.filter((i) => i.status === "DRAFT");
     const sent = invoices.filter((i) => i.status === "SENT");
     const overdue = invoices.filter((i) => i.status === "OVERDUE");
-    const paid = invoices.filter((i) => i.status === "PAID");
+    const paidAll = invoices.filter((i) => i.status === "PAID");
+    const paidThisMonth = paidAll.filter((i) =>
+      (i.issuedDate || "").startsWith(currentYearMonth)
+    );
 
-    const sumMinor = (arr: ERPInvoice[]) =>
-      arr.reduce((acc, item) => acc + item.amountMinor, 0);
+    const sumByCurrency = (arr: ERPInvoice[], curr: "PKR" | "USD") =>
+      arr
+        .filter((i) => (i.currency || "PKR") === curr)
+        .reduce((acc, item) => acc + item.amountMinor, 0);
 
     return {
-      draft: { count: draft.length, totalMinor: sumMinor(draft) },
-      sent: { count: sent.length, totalMinor: sumMinor(sent) },
-      overdue: { count: overdue.length, totalMinor: sumMinor(overdue) },
-      paid: { count: paid.length, totalMinor: sumMinor(paid) },
+      draft: {
+        count: draft.length,
+        pkrMinor: sumByCurrency(draft, "PKR"),
+        usdMinor: sumByCurrency(draft, "USD"),
+      },
+      sent: {
+        count: sent.length,
+        pkrMinor: sumByCurrency(sent, "PKR"),
+        usdMinor: sumByCurrency(sent, "USD"),
+      },
+      overdue: {
+        count: overdue.length,
+        pkrMinor: sumByCurrency(overdue, "PKR"),
+        usdMinor: sumByCurrency(overdue, "USD"),
+      },
+      paidAllCount: paidAll.length,
+      paid: {
+        count: paidThisMonth.length,
+        pkrMinor: sumByCurrency(paidThisMonth, "PKR"),
+        usdMinor: sumByCurrency(paidThisMonth, "USD"),
+      },
     };
   }, [invoices]);
 
   // Filtered Invoices
   const filteredInvoices = useMemo(() => {
+    const cutoffMs =
+      dateWindow === "ALL"
+        ? 0
+        : Date.now() - Number(dateWindow) * 24 * 60 * 60 * 1000;
     return invoices.filter((inv) => {
       if (statusFilter !== "ALL" && inv.status !== statusFilter) return false;
       if (customerFilter !== "ALL" && inv.customerName !== customerFilter)
         return false;
+      if (cutoffMs > 0) {
+        const ts = Date.parse(inv.issuedDate);
+        if (!Number.isNaN(ts) && ts < cutoffMs) return false;
+      }
       return true;
     });
-  }, [invoices, statusFilter, customerFilter]);
+  }, [invoices, statusFilter, customerFilter, dateWindow]);
+
+  function handleExportCsv() {
+    if (filteredInvoices.length === 0) {
+      onShowSnackbar("No invoices match the current filter to export.");
+      return;
+    }
+    const safeCell = (val: unknown) => {
+      let s = String(val ?? "");
+      if (/^[\s]*[=+\-@|]/.test(s)) s = `'${s}`;
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = [
+      "Invoice Number",
+      "Customer",
+      "Email",
+      "Issued Date",
+      "Due Date",
+      "Status",
+      "Currency",
+      "Amount",
+    ];
+    const rows = filteredInvoices.map((inv) => [
+      inv.invoiceNumber,
+      inv.customerName,
+      inv.customerEmail || "",
+      inv.issuedDate,
+      inv.dueDate,
+      inv.status,
+      inv.currency || "PKR",
+      (inv.amountMinor / 100).toFixed(2),
+    ]);
+    const csv = [header, ...rows].map((r) => r.map(safeCell).join(",")).join("\r\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `stacklyra-invoices-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    onShowSnackbar(`Downloaded ${filteredInvoices.length} invoice(s) as CSV.`);
+  }
 
   const paginatedInvoices = useMemo(() => {
     const start = (page - 1) * rowsPerPage;
@@ -789,11 +882,9 @@ export default function InvoicesView({
             <Button
               variant="outlined"
               icon={<Download className="w-4 h-4" strokeWidth={1.8} />}
-              onClick={() =>
-                onShowSnackbar(`Exported ${filteredInvoices.length} invoices to CSV`)
-              }
+              onClick={handleExportCsv}
             >
-              Export
+              Export CSV
             </Button>
             <Button
               variant="filled"
@@ -813,8 +904,13 @@ export default function InvoicesView({
             Draft ({summaryStats.draft.count})
           </div>
           <div className="text-[22px] leading-[28px] font-normal tabular-nums text-md-on-surface">
-            {formatMinorMoney(summaryStats.draft.totalMinor, "PKR")}
+            {formatMinorMoney(summaryStats.draft.pkrMinor, "PKR")}
           </div>
+          {summaryStats.draft.usdMinor > 0 && (
+            <div className="text-xs tabular-nums text-md-on-surface-variant">
+              + {formatMinorMoney(summaryStats.draft.usdMinor, "USD")}
+            </div>
+          )}
         </div>
 
         <div className="rounded-2xl p-5 bg-md-primary-container text-md-on-primary-container space-y-1">
@@ -822,8 +918,13 @@ export default function InvoicesView({
             Awaiting payment ({summaryStats.sent.count})
           </div>
           <div className="text-[22px] leading-[28px] font-normal tabular-nums">
-            {formatMinorMoney(summaryStats.sent.totalMinor, "PKR")}
+            {formatMinorMoney(summaryStats.sent.pkrMinor, "PKR")}
           </div>
+          {summaryStats.sent.usdMinor > 0 && (
+            <div className="text-xs tabular-nums opacity-85">
+              + {formatMinorMoney(summaryStats.sent.usdMinor, "USD")}
+            </div>
+          )}
         </div>
 
         <div className="rounded-2xl p-5 bg-md-error-container text-md-on-error-container space-y-1">
@@ -831,8 +932,13 @@ export default function InvoicesView({
             Overdue ({summaryStats.overdue.count})
           </div>
           <div className="text-[22px] leading-[28px] font-normal tabular-nums">
-            {formatMinorMoney(summaryStats.overdue.totalMinor, "PKR")}
+            {formatMinorMoney(summaryStats.overdue.pkrMinor, "PKR")}
           </div>
+          {summaryStats.overdue.usdMinor > 0 && (
+            <div className="text-xs tabular-nums opacity-90">
+              + {formatMinorMoney(summaryStats.overdue.usdMinor, "USD")}
+            </div>
+          )}
         </div>
 
         <div className="rounded-2xl p-5 bg-md-success-container text-md-on-success-container space-y-1">
@@ -840,8 +946,13 @@ export default function InvoicesView({
             Paid this month ({summaryStats.paid.count})
           </div>
           <div className="text-[22px] leading-[28px] font-normal tabular-nums">
-            {formatMinorMoney(summaryStats.paid.totalMinor, "PKR")}
+            {formatMinorMoney(summaryStats.paid.pkrMinor, "PKR")}
           </div>
+          {summaryStats.paid.usdMinor > 0 && (
+            <div className="text-xs tabular-nums opacity-90">
+              + {formatMinorMoney(summaryStats.paid.usdMinor, "USD")}
+            </div>
+          )}
         </div>
       </div>
 
@@ -860,7 +971,7 @@ export default function InvoicesView({
                   label: "Overdue",
                   count: summaryStats.overdue.count,
                 },
-                { id: "PAID", label: "Paid", count: summaryStats.paid.count },
+                { id: "PAID", label: "Paid", count: summaryStats.paidAllCount },
               ] as const
             ).map((chip) => (
               <FilterChip
@@ -899,9 +1010,22 @@ export default function InvoicesView({
               ]}
             />
 
-            <span className="border-0 h-8 px-3 rounded-lg bg-md-surface-container-low inline-flex items-center text-xs font-medium text-md-on-surface-variant">
-              Issue date: Last 90 days
-            </span>
+            <CompactSelect
+              variant="chip"
+              minMenuWidth={180}
+              value={dateWindow}
+              prefixLabel="Issue date"
+              ariaLabel="Filter by issue date"
+              onChange={(val) => {
+                setDateWindow(val as "ALL" | "30" | "90");
+                setPage(1);
+              }}
+              options={[
+                { value: "ALL", label: "All time" },
+                { value: "30", label: "Last 30 days" },
+                { value: "90", label: "Last 90 days" },
+              ]}
+            />
           </div>
         </div>
 
@@ -914,32 +1038,26 @@ export default function InvoicesView({
             </span>
             <div className="flex flex-wrap items-center gap-2">
               <Button
-                variant="tonal"
-                size="sm"
-                onClick={() => {
-                  onShowSnackbar(
-                    `Sent payment reminders for ${selectedIds.length} invoices`
-                  );
-                  setSelectedIds([]);
-                }}
-              >
-                Send reminders
-              </Button>
-              <Button
                 variant="outlined"
                 size="sm"
-                onClick={() => {
+                onClick={async () => {
                   const ids = [...selectedIds];
+                  const prevSnapshot = invoices;
                   setInvoices((prev) =>
                     prev.map((inv) =>
-                      ids.includes(inv.id) ? { ...inv, status: "SENT" } : inv
+                      ids.includes(inv.id) &&
+                      inv.status !== "CANCELLED" &&
+                      inv.status !== "PAID"
+                        ? { ...inv, status: "SENT" }
+                        : inv
                     )
                   );
                   setSelectedIds([]);
-                  void syncInvoiceMutation(
+                  const ok = await syncInvoiceMutation(
                     { action: "BULK_MARK_SENT", invoiceIds: ids },
-                    `Marked ${ids.length} invoices as Sent`
+                    `Marked ${ids.length} invoice(s) as Sent`
                   );
+                  if (!ok) setInvoices(prevSnapshot);
                 }}
               >
                 Mark as sent
@@ -1048,27 +1166,32 @@ export default function InvoicesView({
 
                         {openMenuId === inv.id && (
                           <div className="absolute right-6 top-12 z-30 w-44 rounded-2xl bg-md-surface-container-lowest border border-md-outline-variant shadow-lg py-1.5 text-left text-xs">
+                            {inv.status !== "CANCELLED" && inv.status !== "PAID" && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const prevSnapshot = invoices;
+                                  setInvoices((prev) =>
+                                    prev.map((x) =>
+                                      x.id === inv.id ? { ...x, status: "PAID" } : x
+                                    )
+                                  );
+                                  setOpenMenuId(null);
+                                  const ok = await syncInvoiceMutation(
+                                    { action: "MARK_PAID", invoiceId: inv.id },
+                                    `Recorded payment for ${inv.invoiceNumber}`
+                                  );
+                                  if (!ok) setInvoices(prevSnapshot);
+                                }}
+                                className="w-full px-4 py-2 hover:bg-md-surface-container-low text-md-on-surface font-medium"
+                              >
+                                Record payment
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => {
-                                setInvoices((prev) =>
-                                  prev.map((x) =>
-                                    x.id === inv.id ? { ...x, status: "PAID" } : x
-                                  )
-                                );
-                                setOpenMenuId(null);
-                                void syncInvoiceMutation(
-                                  { action: "MARK_PAID", invoiceId: inv.id },
-                                  `Recorded payment for ${inv.invoiceNumber}`
-                                );
-                              }}
-                              className="w-full px-4 py-2 hover:bg-md-surface-container-low text-md-on-surface font-medium"
-                            >
-                              Record payment
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
+                              onClick={async () => {
+                                const prevSnapshot = invoices;
                                 const dup: ERPInvoice = {
                                   ...inv,
                                   id: `inv-${Date.now()}`,
@@ -1077,26 +1200,15 @@ export default function InvoicesView({
                                 };
                                 setInvoices((prev) => [dup, ...prev]);
                                 setOpenMenuId(null);
-                                void syncInvoiceMutation(
+                                const ok = await syncInvoiceMutation(
                                   { action: "DUPLICATE", invoice: dup },
                                   `Duplicated ${inv.invoiceNumber}`
                                 );
+                                if (!ok) setInvoices(prevSnapshot);
                               }}
                               className="w-full px-4 py-2 hover:bg-md-surface-container-low text-md-on-surface"
                             >
                               Duplicate
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setOpenMenuId(null);
-                                onShowSnackbar(
-                                  `Reminder emailed to ${inv.customerEmail}`
-                                );
-                              }}
-                              className="w-full px-4 py-2 hover:bg-md-surface-container-low text-md-on-surface"
-                            >
-                              Send reminder
                             </button>
                             {canDeleteInvoices && (
                               <>
@@ -1178,70 +1290,72 @@ export default function InvoicesView({
         </div>
       </Card>
 
-      {/* Confirmation Dialog for Voiding / Deleting an Invoice (Super Admin Only) */}
-      {voidConfirmInvoice && canDeleteInvoices && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-md-on-surface/40 p-4"
-        >
-          <Card className="max-w-md w-full space-y-4">
-            <h3 className="text-[22px] leading-[28px] font-normal text-md-on-surface">
-              {voidConfirmInvoice.mode === "DELETE" ? "Delete" : "Void"}{" "}
-              {voidConfirmInvoice.invoice.invoiceNumber}?
-            </h3>
-            <p className="text-sm text-md-on-surface-variant">
-              {voidConfirmInvoice.mode === "DELETE" ? (
-                <>
-                  This will permanently remove invoice{" "}
-                  <strong className="font-mono text-md-on-surface">
-                    {voidConfirmInvoice.invoice.invoiceNumber}
-                  </strong>{" "}
-                  for {voidConfirmInvoice.invoice.customerName} from the active
-                  register and record the deletion in the audit log.
-                </>
-              ) : (
-                <>
-                  This will mark invoice{" "}
-                  <strong className="font-mono text-md-on-surface">
-                    {voidConfirmInvoice.invoice.invoiceNumber}
-                  </strong>{" "}
-                  for {voidConfirmInvoice.invoice.customerName} as
-                  Cancelled/Voided in the immutable audit register.
-                </>
-              )}
-            </p>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button
-                variant="text"
-                onClick={() => setVoidConfirmInvoice(null)}
-              >
-                Cancel
-              </Button>
-              <Button
-                variant="filled"
-                onClick={async () => {
-                  const target = voidConfirmInvoice;
-                  setVoidConfirmInvoice(null);
-                  await syncInvoiceMutation(
-                    {
-                      action: target.mode,
-                      invoiceId: target.invoice.id,
-                    },
-                    target.mode === "DELETE"
-                      ? `Deleted invoice ${target.invoice.invoiceNumber}`
-                      : `Voided invoice ${target.invoice.invoiceNumber}`
-                  );
-                }}
-              >
-                {voidConfirmInvoice.mode === "DELETE"
-                  ? "Confirm delete"
-                  : "Confirm void"}
-              </Button>
-            </div>
-          </Card>
-        </div>
-      )}
+      {/* Confirmation Dialog for Voiding / Deleting an Invoice (Portaled M3 Dialog) */}
+      <Dialog
+        open={Boolean(voidConfirmInvoice && canDeleteInvoices)}
+        onClose={() => setVoidConfirmInvoice(null)}
+        title={
+          voidConfirmInvoice
+            ? `${voidConfirmInvoice.mode === "DELETE" ? "Delete" : "Void"} ${voidConfirmInvoice.invoice.invoiceNumber}?`
+            : ""
+        }
+        size="sm"
+        footer={
+          <>
+            <Button
+              variant="text"
+              onClick={() => setVoidConfirmInvoice(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="filled"
+              onClick={async () => {
+                if (!voidConfirmInvoice) return;
+                const target = voidConfirmInvoice;
+                setVoidConfirmInvoice(null);
+                await syncInvoiceMutation(
+                  {
+                    action: target.mode,
+                    invoiceId: target.invoice.id,
+                  },
+                  target.mode === "DELETE"
+                    ? `Deleted invoice ${target.invoice.invoiceNumber}`
+                    : `Voided invoice ${target.invoice.invoiceNumber}`
+                );
+              }}
+            >
+              {voidConfirmInvoice?.mode === "DELETE"
+                ? "Confirm delete"
+                : "Confirm void"}
+            </Button>
+          </>
+        }
+      >
+        {voidConfirmInvoice && (
+          <p className="text-sm text-md-on-surface-variant">
+            {voidConfirmInvoice.mode === "DELETE" ? (
+              <>
+                This will permanently remove draft invoice{" "}
+                <strong className="font-mono text-md-on-surface">
+                  {voidConfirmInvoice.invoice.invoiceNumber}
+                </strong>{" "}
+                for {voidConfirmInvoice.invoice.customerName} from the active
+                register and record the deletion in the audit log.
+              </>
+            ) : (
+              <>
+                This will mark invoice{" "}
+                <strong className="font-mono text-md-on-surface">
+                  {voidConfirmInvoice.invoice.invoiceNumber}
+                </strong>{" "}
+                for {voidConfirmInvoice.invoice.customerName} as
+                Cancelled/Voided in the immutable audit register.
+              </>
+            )}
+          </p>
+        )}
+      </Dialog>
     </div>
   );
 }

@@ -1,10 +1,11 @@
 "use client";
 
 import { kitchenStationLabel } from "@/lib/kitchen-stations";
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import QRCode from "qrcode";
 import { Order, PRAConfig } from "@/lib/types";
 import { buildPRAPayload } from "@/lib/pra-client";
-import { CheckCircle2, Code2, Printer, Receipt, Utensils, X } from "lucide-react";
+import { CheckCircle2, Printer, X } from "lucide-react";
 import { Button, SegmentedButton, StatusChip } from "@/components/ui/m3";
 
 interface ReceiptModalProps {
@@ -18,65 +19,76 @@ interface ReceiptModalProps {
 }
 
 function PRAQrMatrix({ value }: { value: string }) {
-  const size = 21;
-  const cells: boolean[][] = [];
+  const [dataUrl, setDataUrl] = useState<string | null>(null);
 
-  let hash = 2166136261;
-  for (let i = 0; i < value.length; i++) {
-    hash ^= value.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+  useEffect(() => {
+    let active = true;
+    const trimmed = (value || "").trim();
+    if (!trimmed) {
+      setDataUrl(null);
+      return;
+    }
+    QRCode.toDataURL(trimmed, {
+      errorCorrectionLevel: "M",
+      margin: 1,
+      width: 160,
+      color: { dark: "#000000", light: "#ffffff" },
+    })
+      .then((url) => {
+        if (active) setDataUrl(url);
+      })
+      .catch(() => {
+        if (active) setDataUrl(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [value]);
+
+  if (!value || !value.trim()) {
+    return (
+      <div className="w-28 h-28 mx-auto border border-dashed border-md-outline-variant rounded-lg flex items-center justify-center text-[10px] text-md-on-surface-variant px-2 text-center">
+        Pending PRA fiscalization
+      </div>
+    );
   }
 
-  const isFinderPattern = (r: number, c: number) => {
-    const inTopLeft = r < 7 && c < 7;
-    const inTopRight = r < 7 && c >= size - 7;
-    const inBottomLeft = r >= size - 7 && c < 7;
-    if (!inTopLeft && !inTopRight && !inBottomLeft) return null;
-
-    const lr = inTopLeft ? r : inTopRight ? r : r - (size - 7);
-    const lc = inTopLeft ? c : inTopRight ? c - (size - 7) : c;
-
-    if (lr === 0 || lr === 6 || lc === 0 || lc === 6) return true;
-    if (lr >= 2 && lr <= 4 && lc >= 2 && lc <= 4) return true;
-    return false;
-  };
-
-  for (let r = 0; r < size; r++) {
-    cells[r] = [];
-    for (let c = 0; c < size; c++) {
-      const finder = isFinderPattern(r, c);
-      if (finder !== null) {
-        cells[r][c] = finder;
-      } else {
-        const seed =
-          (r * 31 + c * 17 + Math.abs(hash) + value.charCodeAt((r + c) % value.length)) % 7;
-        cells[r][c] = seed < 3;
-      }
-    }
+  if (!dataUrl) {
+    return (
+      <div className="w-28 h-28 mx-auto border border-md-outline-variant rounded-lg flex items-center justify-center text-[10px] text-md-on-surface-variant">
+        Generating QR…
+      </div>
+    );
   }
 
   return (
-    <svg
-      viewBox={`0 0 ${size} ${size}`}
-      className="w-28 h-28 mx-auto border-2 border-md-on-surface p-1 bg-md-surface-container-lowest"
-      shapeRendering="crispEdges"
-    >
-      {cells.map((row, rIdx) =>
-        row.map((filled, cIdx) =>
-          filled ? (
-            <rect
-              key={`${rIdx}-${cIdx}`}
-              x={cIdx}
-              y={rIdx}
-              width={1}
-              height={1}
-              fill="currentColor"
-            />
-          ) : null
-        )
-      )}
-    </svg>
+    // eslint-disable-next-line @next/next/no-img-element -- generated QR data URL
+    <img
+      src={dataUrl}
+      alt="PRA e-IMS Verification QR Code"
+      className="w-28 h-28 mx-auto border border-md-on-surface p-1 bg-white rounded"
+    />
   );
+}
+
+function praStatusBadge(status: Order["praSyncStatus"]): {
+  label: string;
+  variant: "success" | "warning" | "error" | "neutral";
+} {
+  switch (status) {
+    case "SYNCED":
+      return { label: "PRA Fiscalized", variant: "success" };
+    case "SIMULATED":
+      return { label: "PRA Sandbox Preview", variant: "neutral" };
+    case "PENDING_OFFLINE":
+      return { label: "Offline · Pending PRA", variant: "warning" };
+    case "FAILED":
+      return { label: "PRA Sync Failed", variant: "error" };
+    case "EXEMPT":
+      return { label: "Tax Exempt", variant: "neutral" };
+    default:
+      return { label: String(status), variant: "neutral" };
+  }
 }
 
 export default function ReceiptModal({ order, praConfig, onClose, logoUrl, businessName }: ReceiptModalProps) {
@@ -84,9 +96,22 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
     "CUSTOMER_BILL"
   );
 
+  useEffect(() => {
+    if (!order) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [order, onClose]);
+
   if (!order) return null;
 
   const praPayload = buildPRAPayload(order, praConfig);
+  const badge = praStatusBadge(order.praSyncStatus);
 
   const stationGroups = order.items.reduce<Record<string, typeof order.items>>((acc, item) => {
     const key = item.kitchenStation;
@@ -99,6 +124,10 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
     <div
       role="dialog"
       aria-modal="true"
+      aria-label={`Invoice ${order.invoiceNumber}`}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       className="fixed inset-0 z-50 flex items-center justify-center bg-(--md-scrim) backdrop-blur-[2px] p-4 md-anim-fade"
     >
       <div className="bg-md-surface-container-lowest rounded-[28px] shadow-(--md-elevation-3) max-w-2xl w-full max-h-[92vh] flex flex-col overflow-hidden md-anim-dialog">
@@ -109,24 +138,9 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
               <CheckCircle2 className="w-5 h-5" strokeWidth={1.8} />
             </div>
             <div>
-              <div className="font-medium text-md-on-surface text-base flex items-center gap-2">
+              <div className="font-medium text-md-on-surface text-base flex items-center gap-2 flex-wrap">
                 <span>Invoice {order.invoiceNumber}</span>
-                <StatusChip
-                  label={
-                    order.praSyncStatus === "PENDING_OFFLINE"
-                      ? "Offline · Pending PRA"
-                      : order.praSyncStatus === "FAILED"
-                      ? "PRA Sync Failed"
-                      : "PRA Fiscalized"
-                  }
-                  variant={
-                    order.praSyncStatus === "PENDING_OFFLINE"
-                      ? "warning"
-                      : order.praSyncStatus === "FAILED"
-                      ? "error"
-                      : "success"
-                  }
-                />
+                <StatusChip label={badge.label} variant={badge.variant} />
               </div>
               <div className="text-xs font-mono text-md-on-surface-variant">
                 PRA Fiscal Invoice #: {order.praInvoiceNumber}
@@ -152,6 +166,7 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
 
           <Button
             variant="filled"
+            disabled={activeView === "PRA_JSON"}
             icon={<Printer className="w-4 h-4" strokeWidth={1.8} />}
             onClick={() => window.print()}
           >
@@ -323,7 +338,14 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
                     {praConfig.imsEndpointUrl}
                   </code>
                 </div>
-                <StatusChip label="HTTP 200 (Code 100)" variant="success" />
+                <StatusChip
+                  label={
+                    order.praResponseCode
+                      ? `${badge.label} (${order.praResponseCode})`
+                      : badge.label
+                  }
+                  variant={badge.variant}
+                />
               </div>
               <pre className="bg-md-surface-container-low text-md-on-surface border border-md-outline-variant rounded-2xl p-4 text-xs font-mono overflow-x-auto">
                 {JSON.stringify(praPayload, null, 2)}

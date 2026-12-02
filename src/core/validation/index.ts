@@ -1,23 +1,28 @@
+const MAX_SANITIZE_DEPTH = 32;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /**
- * Zero-Trust Boundary Validation & NoSQL Injection Sanitizer
- * Strips any MongoDB operator keys starting with '$' or containing '.'
- * and validates payload shapes strictly.
+ * Zero-Trust Boundary Validation & Payload Sanitizer
+ * Strips operator keys ('$...', 'a.b') and prototype-pollution keys
+ * ('__proto__', 'constructor', 'prototype') with bounded recursion depth.
  */
-export function sanitizeNoSqlPayload<T>(input: T): T {
+export function sanitizeNoSqlPayload<T>(input: T, depth = 0): T {
+  if (depth > MAX_SANITIZE_DEPTH) {
+    throw new Error("Validation Error: Request payload exceeds maximum nesting depth.");
+  }
   if (input === null || input === undefined) {
     return input;
   }
   if (Array.isArray(input)) {
-    return input.map((item) => sanitizeNoSqlPayload(item)) as unknown as T;
+    return input.map((item) => sanitizeNoSqlPayload(item, depth + 1)) as unknown as T;
   }
   if (typeof input === "object") {
     const clean: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(input as Record<string, unknown>)) {
-      // Block NoSQL operator injection ($gt, $ne, $where, dot-notation)
-      if (key.startsWith("$") || key.includes(".")) {
+      if (FORBIDDEN_KEYS.has(key) || key.startsWith("$") || key.includes(".")) {
         continue;
       }
-      clean[key] = sanitizeNoSqlPayload(value);
+      clean[key] = sanitizeNoSqlPayload(value, depth + 1);
     }
     return clean as T;
   }

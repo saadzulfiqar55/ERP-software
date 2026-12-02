@@ -7,13 +7,16 @@ export function formatMinorMoney(
   currency: "PKR" | "USD" = "PKR"
 ): string {
   const safeMinor = Math.round(Number.isFinite(amountMinor) ? amountMinor : 0);
-  const majorUnits = Math.trunc(safeMinor / 100);
+  const majorUnits = safeMinor / 100;
+  const hasFraction = safeMinor % 100 !== 0;
+  const minFrac = currency === "USD" || hasFraction ? 2 : 0;
+  const maxFrac = currency === "USD" || hasFraction ? 2 : 0;
 
   return new Intl.NumberFormat("en-US", {
     style: "currency",
     currency,
-    maximumFractionDigits: 0,
-    minimumFractionDigits: 0,
+    maximumFractionDigits: maxFrac,
+    minimumFractionDigits: minFrac,
   }).format(majorUnits);
 }
 

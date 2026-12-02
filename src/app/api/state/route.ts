@@ -1,4 +1,6 @@
+import crypto from "node:crypto";
 import { NextResponse } from "next/server";
+import { assertTenantMutationOrigin } from "@/lib/config";
 import { readPlatformSession } from "@/core/platform";
 import { appendAuditLog, DEFAULT_BRANCH_ID, DEFAULT_TENANT_ID } from "@/core/audit";
 import {
@@ -30,7 +32,7 @@ import {
   Product,
   UserProfile,
 } from "@/lib/types";
-import { InventoryService } from "@/modules/inventory/inventory.service";
+import { assertSafeProductImageUrl, InventoryService } from "@/modules/inventory/inventory.service";
 
 export const dynamic = "force-dynamic";
 
@@ -55,6 +57,12 @@ async function handleGet(request: Request) {
 
   if (sessionTenantId) {
     const db = await readDbAsync(sessionTenantId);
+    if (db.tenant.status === "PAUSED" || db.tenant.status === "DELETED") {
+      return NextResponse.json(
+        { authenticated: false, error: "This workspace is not active. Contact StackLyra support." },
+        { status: 403 }
+      );
+    }
     const actor = await tryResolveOptionalActor(db);
     return NextResponse.json(buildScopedStateResponse(db, actor));
   }
@@ -66,6 +74,9 @@ async function handleGet(request: Request) {
 
 export async function PUT(request: Request) {
   try {
+    const originBlocked = assertTenantMutationOrigin(request);
+    if (originBlocked) return originBlocked;
+
     const sessionTenantId = await resolveAuthenticatedTenantId();
     if (!sessionTenantId) {
       return NextResponse.json(
@@ -77,10 +88,17 @@ export async function PUT(request: Request) {
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
 
-    // Network calls must not run while the tenant write lock is held.
-    const dbPing = body.mongoConfig
-      ? await pingPostgresConnection(getEnvDatabaseConfig().uri)
-      : null;
+    // Network calls must not run while the tenant write lock is held — and only run if caller is platform admin.
+    let dbPing: Awaited<ReturnType<typeof pingPostgresConnection>> | null = null;
+    if (body.mongoConfig) {
+      if (!(await readPlatformSession())) {
+        return NextResponse.json(
+          { error: "RBAC Access Denied: database connection settings are managed by the StackLyra platform." },
+          { status: 403 }
+        );
+      }
+      dbPing = await pingPostgresConnection(getEnvDatabaseConfig().uri);
+    }
 
     let resolvedActor: UserProfile | null = null;
     const touchedSections = new Set<PostgresSyncSection>();
@@ -93,9 +111,35 @@ export async function PUT(request: Request) {
         if (body.praConfig) {
           const actor = await assertActorPermission(txDb, "settings:pra:manage");
           resolvedActor = actor;
+          const incoming = body.praConfig as Partial<PRAConfig> & { clearApiToken?: boolean };
+          const clampRate = (val: unknown, fallback: number) => {
+            if (val === undefined || val === null || val === "") return fallback;
+            const n = Number(val);
+            if (!Number.isFinite(n) || n < 0 || n > 100) {
+              throw new Error("Tax and service charge rates must be between 0% and 100%.");
+            }
+            return n;
+          };
+          // Preserve existing write-only apiToken when client submits blank string unless explicitly cleared.
+          const nextApiToken = incoming.clearApiToken
+            ? ""
+            : typeof incoming.apiToken === "string" && incoming.apiToken.trim().length > 0
+            ? incoming.apiToken.trim()
+            : txDb.praConfig.apiToken;
+          const { hasApiToken: _omitHas, clearApiToken: _omitClear, ...safeIncoming } = incoming;
+          void _omitHas;
+          void _omitClear;
           txDb.praConfig = {
             ...txDb.praConfig,
-            ...(body.praConfig as Partial<PRAConfig>),
+            ...safeIncoming,
+            apiToken: nextApiToken,
+            cashTaxRate: clampRate(incoming.cashTaxRate, txDb.praConfig.cashTaxRate),
+            cardTaxRate: clampRate(incoming.cardTaxRate, txDb.praConfig.cardTaxRate),
+            retailTaxRate: clampRate(incoming.retailTaxRate, txDb.praConfig.retailTaxRate),
+            serviceChargePercent: clampRate(
+              incoming.serviceChargePercent,
+              txDb.praConfig.serviceChargePercent
+            ),
           };
           appendAuditLog(txDb, {
             tenantId,
@@ -208,10 +252,23 @@ export async function PUT(request: Request) {
             productId: string;
             imageUrl: string;
           };
+          const safeUrl = assertSafeProductImageUrl(imageUrl) ?? "";
           txDb.products = txDb.products.map((p) =>
-            p.id === productId ? { ...p, imageUrl } : p
+            p.id === productId ? { ...p, imageUrl: safeUrl } : p
           );
+          appendAuditLog(txDb, {
+            tenantId,
+            actorId: actor.id,
+            actorName: actor.name,
+            actorRole: actor.role,
+            module: "INVENTORY",
+            action: "UPDATE",
+            entityType: "Product",
+            entityId: String(productId || ""),
+            summary: safeUrl ? "Updated product photo." : "Removed product photo.",
+          });
           touchedSections.add("PRODUCTS");
+          touchedSections.add("IMMUTABLE_AUDIT_LOGS");
         }
 
         // Material Stock CRUD
@@ -221,7 +278,7 @@ export async function PUT(request: Request) {
           assertTenantFeature(txDb.tenant, "material_stock", "Material Stock Tracking");
           const item = body.addStockItem as StockLevelMonitorItem;
           const cleanItem: StockLevelMonitorItem = {
-            id: item.id || `stk-${Date.now()}`,
+            id: item.id || `stk-${crypto.randomUUID()}`,
             name: String(item.name || "").trim(),
             sku:
               String(item.sku || "").trim() ||
@@ -357,15 +414,24 @@ export async function PUT(request: Request) {
         if (body.openShift) {
           const actor = await assertActorPermission(txDb, "pos:sale:create");
           resolvedActor = actor;
-          const floatPkr = Math.max(
-            0,
-            Number(
-              (body.openShift as { openingFloatPkr?: number }).openingFloatPkr
-            ) || 0
+          assertTenantFeature(
+            txDb.tenant,
+            "shift_reconciliation",
+            "Cashier Shift Reconciliation"
           );
+          const alreadyOpen = (txDb.cashierShifts || []).some((s) => s.status === "OPEN");
+          if (alreadyOpen) {
+            throw new Error("A cashier shift is already open. Close the current shift before opening a new one.");
+          }
+          const floatPkr = Number(
+            (body.openShift as { openingFloatPkr?: number }).openingFloatPkr ?? 0
+          );
+          if (!Number.isFinite(floatPkr) || floatPkr < 0) {
+            throw new Error("Opening float must be a non-negative number.");
+          }
           const floatMinor = toMinorUnits(floatPkr);
           const newShift: CashierShift = {
-            id: `shift-${Date.now()}`,
+            id: `shift-${crypto.randomUUID()}`,
             tenantId,
             branchId: actor.branchId || DEFAULT_BRANCH_ID,
             openedAt: new Date().toISOString(),
@@ -396,33 +462,47 @@ export async function PUT(request: Request) {
         if (body.reconcileShift) {
           const actor = await assertActorPermission(txDb, "pos:sale:create");
           resolvedActor = actor;
-          const { countedCashPkr } = body.reconcileShift as {
+          assertTenantFeature(
+            txDb.tenant,
+            "shift_reconciliation",
+            "Cashier Shift Reconciliation"
+          );
+          const { countedCashPkr, close } = body.reconcileShift as {
             countedCashPkr: number;
+            close?: boolean;
           };
-          if (txDb.cashierShifts && txDb.cashierShifts.length > 0) {
-            const shift = txDb.cashierShifts[0];
-            const countedMinor = toMinorUnits(countedCashPkr);
-            const varianceMinor =
-              countedMinor - shift.expectedClosingCashMinor;
-            txDb.cashierShifts[0] = {
-              ...shift,
-              countedClosingCashMinor: countedMinor,
-              varianceMinor,
-            };
-            appendAuditLog(txDb, {
-              tenantId,
-              actorId: actor.id,
-              actorName: actor.name,
-              actorRole: actor.role,
-              module: "POS",
-              action: "UPDATE",
-              entityType: "CashierShift",
-              entityId: shift.id,
-              summary: `Reconciled cashier shift drawer (Counted: PKR ${countedCashPkr.toLocaleString()}).`,
-            });
-            touchedSections.add("CASHIER_SHIFTS");
-            touchedSections.add("IMMUTABLE_AUDIT_LOGS");
+          const parsedCounted = Number(countedCashPkr);
+          if (!Number.isFinite(parsedCounted) || parsedCounted < 0) {
+            throw new Error("Counted cash must be a non-negative number.");
           }
+          const openIdx = (txDb.cashierShifts || []).findIndex((s) => s.status === "OPEN");
+          if (openIdx === -1) {
+            throw new Error("No open cashier shift found to reconcile.");
+          }
+          const shift = txDb.cashierShifts[openIdx];
+          const countedMinor = toMinorUnits(parsedCounted);
+          const varianceMinor = countedMinor - shift.expectedClosingCashMinor;
+          txDb.cashierShifts[openIdx] = {
+            ...shift,
+            countedClosingCashMinor: countedMinor,
+            varianceMinor,
+            ...(close ? { status: "CLOSED" as const, closedAt: new Date().toISOString() } : {}),
+          };
+          appendAuditLog(txDb, {
+            tenantId,
+            actorId: actor.id,
+            actorName: actor.name,
+            actorRole: actor.role,
+            module: "POS",
+            action: "UPDATE",
+            entityType: "CashierShift",
+            entityId: shift.id,
+            summary: close
+              ? `Closed cashier shift Z-report (Counted: PKR ${parsedCounted.toLocaleString()}, Variance: PKR ${(varianceMinor / 100).toLocaleString()}).`
+              : `Reconciled cashier shift drawer (Counted: PKR ${parsedCounted.toLocaleString()}, Variance: PKR ${(varianceMinor / 100).toLocaleString()}).`,
+          });
+          touchedSections.add("CASHIER_SHIFTS");
+          touchedSections.add("IMMUTABLE_AUDIT_LOGS");
         }
 
         if (body.approveTaskId) {
