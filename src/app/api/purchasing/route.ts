@@ -1,5 +1,13 @@
 import { NextResponse } from "next/server";
 import { assertTenantMutationOrigin } from "@/lib/config";
+import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
+  lookupIdempotencyRecord,
+  mapIdempotencyError,
+  storeIdempotencyRecord,
+} from "@/core/idempotency";
 import { assertActorPermission } from "@/core/auth";
 import { hasGranularPermission } from "@/core/auth/permissions";
 import { readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
@@ -132,12 +140,12 @@ export async function POST(request: Request) {
   }
   const action = body.action;
   const permission = action === "RECEIVE" ? "purchasing:receive" : "purchasing:manage";
-  const idemKey =
-    typeof body.idempotencyKey === "string" && body.idempotencyKey.length <= 100
-      ? body.idempotencyKey
-      : "";
+  let replayed = false;
 
   try {
+    const idemKey = extractIdempotencyKey(request, body as Record<string, unknown>);
+    const requestHash = idemKey ? computeRequestFingerprint(body) : undefined;
+
     const { result, db } = await withTransaction(
       async (txDb, ctx) => {
         const actor = await assertActorPermission(txDb, permission);
@@ -146,8 +154,9 @@ export async function POST(request: Request) {
         if (action === "RECEIVE") {
           if (!idemKey) throw new PurchasingError("Missing idempotencyKey.");
           const scope = `PURCHASING_RECEIVE:${txDb.tenant.id}`;
-          const replay = await ctx.findIdempotency(scope, idemKey);
+          const replay = await lookupIdempotencyRecord(ctx, idemKey, scope, requestHash);
           if (replay) {
+            replayed = true;
             return { actor, message: "Already recorded.", replay: replay.responseBody };
           }
           const { grn } = PurchasingService.receive(
@@ -161,10 +170,18 @@ export async function POST(request: Request) {
             actor
           );
           const summary = { grnId: grn.id, grnNumber: grn.grnNumber, totalMinor: grn.totalMinor, ledgerVoucherNo: grn.ledgerVoucherNo || null };
-          await ctx.storeIdempotency(scope, idemKey, 200, summary);
+          await storeIdempotencyRecord(ctx, idemKey, scope, 200, summary, requestHash);
           return { actor, message: `Recorded ${grn.grnNumber}.`, grn: summary };
         }
 
+        const scope = `PURCHASING_MUTATION:${txDb.tenant.id}:${action}`;
+        const replay = await lookupIdempotencyRecord(ctx, idemKey, scope, requestHash);
+        if (replay) {
+          replayed = true;
+          return { actor, ...(replay.responseBody as Record<string, unknown>) };
+        }
+
+        let payload: Record<string, unknown>;
         switch (action) {
           case "CREATE_SUPPLIER": {
             const supplier = PurchasingService.createSupplier(
@@ -172,7 +189,8 @@ export async function POST(request: Request) {
               { name: String(body.name || ""), phone: body.phone, ntnOrCnic: body.ntnOrCnic },
               actor
             );
-            return { actor, message: `Added supplier ${supplier.name}.`, supplierId: supplier.id };
+            payload = { message: `Added supplier ${supplier.name}.`, supplierId: supplier.id };
+            break;
           }
           case "SAVE_ORDER": {
             const po = PurchasingService.saveOrder(
@@ -187,27 +205,33 @@ export async function POST(request: Request) {
               },
               actor
             );
-            return {
-              actor,
+            payload = {
               message: po.status === "ORDERED" ? `Placed ${po.poNumber}.` : `Saved draft ${po.poNumber}.`,
               poId: po.id,
             };
+            break;
           }
           case "PLACE_ORDER": {
             const po = PurchasingService.placeOrder(txDb, String(body.poId || ""), actor);
-            return { actor, message: `Placed ${po.poNumber}.`, poId: po.id };
+            payload = { message: `Placed ${po.poNumber}.`, poId: po.id };
+            break;
           }
           case "CANCEL_ORDER": {
             const po = PurchasingService.cancelOrder(txDb, String(body.poId || ""), String(body.reason || ""), actor);
-            return { actor, message: `Cancelled ${po.poNumber}.`, poId: po.id };
+            payload = { message: `Cancelled ${po.poNumber}.`, poId: po.id };
+            break;
           }
           case "CLOSE_ORDER": {
             const po = PurchasingService.closeOrder(txDb, String(body.poId || ""), actor);
-            return { actor, message: `Closed ${po.poNumber}.`, poId: po.id };
+            payload = { message: `Closed ${po.poNumber}.`, poId: po.id };
+            break;
           }
           default:
             throw new PurchasingError(`Unknown action "${action}".`);
         }
+
+        await storeIdempotencyRecord(ctx, idemKey, scope, 200, payload, requestHash);
+        return { actor, ...payload };
       },
       undefined,
       undefined,
@@ -218,8 +242,15 @@ export async function POST(request: Request) {
     // transaction draft only holds the new ones).
     const { actor, ...rest } = result;
     const view = await readTenantSlice(db.tenant.id, VIEW_FIELDS);
-    return NextResponse.json({ ...rest, ...buildView(view, actor) });
+    return NextResponse.json(
+      { ...rest, ...buildView(view, actor) },
+      { headers: idempotencyResponseHeaders(replayed) }
+    );
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     if (err instanceof PurchasingError) {
       return NextResponse.json({ error: err.message }, { status: err.status });
     }

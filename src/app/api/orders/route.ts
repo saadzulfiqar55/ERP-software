@@ -9,7 +9,11 @@ import {
 import { buildScopedStateResponse } from "@/core/auth/state-scoper";
 import { mapDataLayerError, withTransaction } from "@/core/db";
 import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
   lookupIdempotencyRecord,
+  mapIdempotencyError,
   storeIdempotencyRecord,
 } from "@/core/idempotency";
 import { SaaSEntitlementError } from "@/core/saas/entitlements";
@@ -55,34 +59,44 @@ export async function POST(request: Request) {
 
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
-    const idempotencyKey = body.idempotencyKey as string | undefined;
+    const idempotencyKey = extractIdempotencyKey(request, body);
+    const requestHash = idempotencyKey ? computeRequestFingerprint(body) : undefined;
 
     let actorRef: UserProfile | null = null;
+    let replayed = false;
 
     const { result, db } = await withTransaction(
       async (txDb, ctx) => {
         const actor = await assertActorPermission(txDb, "pos:sale:create");
         actorRef = actor;
+        const scope = `POS_ORDER_CREATE:${txDb.tenant.id}`;
 
         const cached = await lookupIdempotencyRecord(
           ctx,
           idempotencyKey,
-          `POS_ORDER_CREATE:${txDb.tenant.id}`
+          scope,
+          requestHash
         );
         if (cached) {
+          replayed = true;
           return cached.responseBody as ReturnType<
             typeof POSService.completeSaleTransaction
           >;
         }
 
-        const saleResult = POSService.completeSaleTransaction(txDb, body, actor);
+        const saleResult = POSService.completeSaleTransaction(
+          txDb,
+          { ...body, idempotencyKey: idempotencyKey ?? body.idempotencyKey },
+          actor
+        );
 
         await storeIdempotencyRecord(
           ctx,
           idempotencyKey,
-          `POS_ORDER_CREATE:${txDb.tenant.id}`,
+          scope,
           200,
-          saleResult
+          saleResult,
+          requestHash
         );
 
         return saleResult;
@@ -98,12 +112,19 @@ export async function POST(request: Request) {
       sessionTenantId
     );
 
-    return NextResponse.json({
-      order: result.order,
-      praPayload: result.praPayload,
-      db: buildScopedStateResponse(db, actorRef),
-    });
+    return NextResponse.json(
+      {
+        order: result.order,
+        praPayload: result.praPayload,
+        db: buildScopedStateResponse(db, actorRef),
+      },
+      { headers: idempotencyResponseHeaders(replayed) }
+    );
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     const dataLayer = mapDataLayerError(err);
     if (dataLayer) {
       return NextResponse.json(dataLayer.body, { status: dataLayer.status });

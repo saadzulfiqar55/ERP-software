@@ -8,6 +8,14 @@ import {
 } from "@/core/auth";
 import { mapDataLayerError, nextSequentialNumber, withTransaction } from "@/core/db";
 import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
+  lookupIdempotencyRecord,
+  mapIdempotencyError,
+  storeIdempotencyRecord,
+} from "@/core/idempotency";
+import {
   assertTenantFeature,
   SaaSEntitlementError,
 } from "@/core/saas/entitlements";
@@ -30,11 +38,20 @@ export async function POST(request: Request) {
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
     const action = String(body.action || "");
+    const idempotencyKey = extractIdempotencyKey(request, body);
+    const requestHash = idempotencyKey ? computeRequestFingerprint(body) : undefined;
+    let replayed = false;
 
     const { db } = await withTransaction(
-      async (txDb) => {
+      async (txDb, ctx) => {
         assertTenantFeature(txDb.tenant, "invoices", "Invoicing Module");
         const tenantId = txDb.tenant.id;
+        const scope = `INVOICE_MUTATION:${tenantId}:${action || "UNKNOWN"}`;
+        const cached = await lookupIdempotencyRecord(ctx, idempotencyKey, scope, requestHash);
+        if (cached) {
+          replayed = true;
+          return cached.responseBody;
+        }
         const currentList: ERPInvoice[] = txDb.erpInvoices ?? [];
 
         if (action === "VOID" || action === "DELETE") {
@@ -80,6 +97,7 @@ export async function POST(request: Request) {
               summary: `Super Admin voided invoice ${target.invoiceNumber}.`,
             });
           }
+          await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, { ok: true }, requestHash);
           return true;
         }
 
@@ -221,16 +239,24 @@ export async function POST(request: Request) {
           throw new Error(`Unsupported invoice action: ${action}`);
         }
 
+        await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, { ok: true }, requestHash);
         return true;
       },
       ["INVOICES", "IMMUTABLE_AUDIT_LOGS"],
       sessionTenantId
     );
 
-    return NextResponse.json({
-      erpInvoices: db.erpInvoices || [],
-    });
+    return NextResponse.json(
+      {
+        erpInvoices: db.erpInvoices || [],
+      },
+      { headers: idempotencyResponseHeaders(replayed) }
+    );
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     const dataLayer = mapDataLayerError(err);
     if (dataLayer) {
       return NextResponse.json(dataLayer.body, { status: dataLayer.status });

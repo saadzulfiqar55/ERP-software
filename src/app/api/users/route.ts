@@ -14,6 +14,14 @@ import {
 } from "@/core/auth";
 import { mapDataLayerError, withTransaction } from "@/core/db";
 import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
+  lookupIdempotencyRecord,
+  mapIdempotencyError,
+  storeIdempotencyRecord,
+} from "@/core/idempotency";
+import {
   assertTenantSeatQuota,
   assertTenantWriteActive,
   SaaSEntitlementError,
@@ -66,14 +74,28 @@ export async function POST(request: Request) {
 
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
+    const idempotencyKey = extractIdempotencyKey(request, body);
+    const requestHash = idempotencyKey ? computeRequestFingerprint(body) : undefined;
+    let replayed = false;
 
     const { result, db, actorRef } = await withTransaction(
-      async (txDb) => {
+      async (txDb, ctx) => {
         const actor = await assertActorPermission(txDb, "users:manage");
         assertTenantWriteActive(txDb.tenant);
         const tenantId = txDb.tenant.id;
 
         const action = (body.action as string) || "CREATE";
+        const scope = `USER_MUTATION:${tenantId}:${action}`;
+        const cached = await lookupIdempotencyRecord(ctx, idempotencyKey, scope, requestHash);
+        if (cached) {
+          replayed = true;
+          return { ...(cached.responseBody as Record<string, unknown>), actor };
+        }
+
+        const commitPublic = async <T extends Record<string, unknown>>(payload: T) => {
+          await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, payload, requestHash);
+          return { ...payload, actor };
+        };
 
         // Upgrade any legacy plaintext staff PINs in this workspace to scrypt hashes.
         migrateLegacyPins(txDb.users);
@@ -122,7 +144,7 @@ export async function POST(request: Request) {
             entityId: targetId,
             summary: `Reset PIN and cleared sign-in lockout for "${target.name}".`,
           });
-          return { pinResetUserId: targetId, actor };
+          return commitPublic({ pinResetUserId: targetId });
         }
 
         if (action === "RESET_PASSWORD") {
@@ -168,7 +190,7 @@ export async function POST(request: Request) {
             entityId: targetId,
             summary: `Set a new password for "${target.name}" and signed them out everywhere.`,
           });
-          return { pinResetUserId: targetId, actor };
+          return commitPublic({ pinResetUserId: targetId });
         }
 
         if (action === "SIGN_OUT_USER") {
@@ -193,7 +215,7 @@ export async function POST(request: Request) {
             entityId: targetId,
             summary: `Signed "${target.name}" out of every device.`,
           });
-          return { signOutUserId: targetId, actor };
+          return commitPublic({ signOutUserId: targetId });
         }
 
         if (action === "UNLOCK") {
@@ -220,7 +242,7 @@ export async function POST(request: Request) {
             entityId: targetId,
             summary: `Cleared sign-in lockout for "${target.name}".`,
           });
-          return { unlockedUserId: targetId, actor };
+          return commitPublic({ unlockedUserId: targetId });
         }
 
         if (action === "CHANGE_PASSWORD") {
@@ -277,7 +299,7 @@ export async function POST(request: Request) {
             summary: `Owner / Admin "${actor.name}" rotated their account password.`,
           });
 
-          return { passwordChanged: true, actor };
+          return commitPublic({ passwordChanged: true });
         }
 
         if (action === "DELETE") {
@@ -326,7 +348,7 @@ export async function POST(request: Request) {
             summary: `Removed staff profile "${target.name}" (${target.role}).`,
           });
 
-          return { removedUserId: targetId, actor };
+          return commitPublic({ removedUserId: targetId });
         }
 
         // Enforce SaaS plan seat quota before adding a new staff member
@@ -442,7 +464,7 @@ export async function POST(request: Request) {
           summary: `Added new ${created.role} profile "${created.name}" to workspace "${txDb.tenant.slug}".`,
         });
 
-        return { user: sanitizeUserForClient(created, actor), actor };
+        return commitPublic({ user: sanitizeUserForClient(created, actor) });
       },
       ["USERS", "SESSIONS", "IMMUTABLE_AUDIT_LOGS"],
       sessionTenantId
@@ -453,6 +475,7 @@ export async function POST(request: Request) {
     }));
 
     // After the change is committed, end the sessions it invalidates.
+    // Skip on idempotent replays so newer sessions created after the original call aren't revoked.
     const changed = result as {
       pinResetUserId?: string;
       removedUserId?: string;
@@ -460,38 +483,47 @@ export async function POST(request: Request) {
       passwordChanged?: boolean;
     };
     let signedOutSessions = 0;
-    if (changed.pinResetUserId) {
-      signedOutSessions += await revokeUserSessions(sessionTenantId, changed.pinResetUserId, "PIN_RESET");
-    }
-    if (changed.removedUserId) {
-      signedOutSessions += await revokeUserSessions(sessionTenantId, changed.removedUserId, "PROFILE_REMOVED");
-    }
-    if (changed.signOutUserId) {
-      signedOutSessions += await revokeUserSessions(sessionTenantId, changed.signOutUserId, "SIGNED_OUT_BY_OWNER");
-    }
-    if (changed.passwordChanged && actorRef) {
-      // Keep the device that changed the password; sign out every other one.
-      const current = await readVerifiedJwtCookie();
-      signedOutSessions += await revokeUserSessions(
-        sessionTenantId,
-        actorRef.id,
-        "PASSWORD_CHANGED",
-        current?.decoded.sid
-      );
+    if (!replayed) {
+      if (changed.pinResetUserId) {
+        signedOutSessions += await revokeUserSessions(sessionTenantId, changed.pinResetUserId, "PIN_RESET");
+      }
+      if (changed.removedUserId) {
+        signedOutSessions += await revokeUserSessions(sessionTenantId, changed.removedUserId, "PROFILE_REMOVED");
+      }
+      if (changed.signOutUserId) {
+        signedOutSessions += await revokeUserSessions(sessionTenantId, changed.signOutUserId, "SIGNED_OUT_BY_OWNER");
+      }
+      if (changed.passwordChanged && actorRef) {
+        // Keep the device that changed the password; sign out every other one.
+        const current = await readVerifiedJwtCookie();
+        signedOutSessions += await revokeUserSessions(
+          sessionTenantId,
+          actorRef.id,
+          "PASSWORD_CHANGED",
+          current?.decoded.sid
+        );
+      }
     }
 
     // Strip raw DB actor (contains passwordHash) before serializing response (P0-2).
     const { actor: _omitActor, ...publicResult } = result as Record<string, unknown>;
     void _omitActor;
 
-    return NextResponse.json({
-      ...publicResult,
-      signedOutSessions,
-      users: db.users.map((u) => sanitizeUserForClient(u, actorRef)),
-      sessionCounts: await countActiveSessionsByUser(sessionTenantId),
-      immutableAuditLogs: db.immutableAuditLogs,
-    });
+    return NextResponse.json(
+      {
+        ...publicResult,
+        signedOutSessions,
+        users: db.users.map((u) => sanitizeUserForClient(u, actorRef)),
+        sessionCounts: await countActiveSessionsByUser(sessionTenantId),
+        immutableAuditLogs: db.immutableAuditLogs,
+      },
+      { headers: idempotencyResponseHeaders(replayed) }
+    );
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     const dataLayer = mapDataLayerError(err);
     if (dataLayer) {
       return NextResponse.json(dataLayer.body, { status: dataLayer.status });

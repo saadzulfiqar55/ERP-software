@@ -5,18 +5,26 @@ import { ERP_VERSION_TAG } from "@/lib/version";
 
 export const dynamic = "force-dynamic";
 
-/**
- * GET /api/health
- * Lightweight operational health probe for uptime monitors & load balancers.
- * Never exposes database URIs, credentials, or tenant details.
- */
-export async function GET() {
+const HEALTH_CACHE_TTL_MS = 5_000;
+
+interface CachedHealthResult {
+  expiresAt: number;
+  status: number;
+  body: Record<string, unknown>;
+}
+
+let cachedHealth: CachedHealthResult | null = null;
+let inFlightCheck: Promise<CachedHealthResult> | null = null;
+
+async function runHealthProbe(): Promise<CachedHealthResult> {
   const startedAt = Date.now();
   try {
     const sql = await getReadyDatabase();
     await runQuery(sql, "SELECT 1 AS ok");
-    return NextResponse.json(
-      {
+    const entry: CachedHealthResult = {
+      expiresAt: Date.now() + HEALTH_CACHE_TTL_MS,
+      status: 200,
+      body: {
         ok: true,
         service: "stacklyra-erp",
         version: ERP_VERSION_TAG,
@@ -24,24 +32,56 @@ export async function GET() {
         db: "connected",
         latencyMs: Date.now() - startedAt,
       },
-      {
-        status: 200,
-        headers: { "Cache-Control": "no-store, max-age=0" },
-      }
-    );
+    };
+    cachedHealth = entry;
+    return entry;
   } catch {
-    return NextResponse.json(
-      {
+    const entry: CachedHealthResult = {
+      expiresAt: Date.now() + HEALTH_CACHE_TTL_MS,
+      status: 503,
+      body: {
         ok: false,
         service: "stacklyra-erp",
         version: ERP_VERSION_TAG,
         db: "unavailable",
         latencyMs: Date.now() - startedAt,
       },
+    };
+    cachedHealth = entry;
+    return entry;
+  }
+}
+
+/**
+ * GET /api/health
+ * Lightweight operational health probe for uptime monitors, desktop apps, and load balancers.
+ * Coalesces concurrent checks and caches the DB ping for 5 seconds to prevent connection-pool storms.
+ * Never exposes database URIs, credentials, or tenant details.
+ */
+export async function GET() {
+  const now = Date.now();
+  if (cachedHealth && now < cachedHealth.expiresAt) {
+    return NextResponse.json(
+      { ...cachedHealth.body, cached: true },
       {
-        status: 503,
+        status: cachedHealth.status,
         headers: { "Cache-Control": "no-store, max-age=0" },
       }
     );
   }
+
+  if (!inFlightCheck) {
+    inFlightCheck = runHealthProbe().finally(() => {
+      inFlightCheck = null;
+    });
+  }
+
+  const result = await inFlightCheck;
+  return NextResponse.json(
+    { ...result.body, cached: false },
+    {
+      status: result.status,
+      headers: { "Cache-Control": "no-store, max-age=0" },
+    }
+  );
 }

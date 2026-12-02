@@ -82,7 +82,7 @@ export function getCorsHeaders(requestOrigin?: string | null): Record<string, st
     "Access-Control-Allow-Origin": allowOrigin,
     "Access-Control-Allow-Methods": "GET, POST, PUT, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Content-Type, Authorization, X-StackLyra-Signature, X-StackLyra-Timestamp, X-Tenant-Slug",
+      "Content-Type, Authorization, Idempotency-Key, X-Idempotency-Key, X-StackLyra-Signature, X-StackLyra-Timestamp, X-Tenant-Slug",
     "Access-Control-Allow-Credentials": "true",
     Vary: "Origin",
   };

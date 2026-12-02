@@ -94,10 +94,14 @@ export default function InvoicesView({
     payload: Record<string, unknown>,
     successMsg: string
   ) {
+    const idemKey = `q-inv-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     try {
       const res = await fetch("/api/invoices", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idemKey,
+        },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
@@ -123,7 +127,7 @@ export default function InvoicesView({
         [
           ...existingQueue,
           {
-            id: `q-inv-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id: idemKey,
             tenantId,
             url: "/api/invoices",
             method: "POST",

@@ -30,6 +30,14 @@ const { assertTenantWriteActive, buildTenantSubscription, hasTenantFeature } = a
 const { buildScopedStateResponse } = await import("@/core/auth/state-scoper");
 const { getCorsHeaders } = await import("@/lib/config");
 const { mapDataLayerError } = await import("@/core/db");
+const {
+  extractIdempotencyKey,
+  computeRequestFingerprint,
+  lookupIdempotencyRecord,
+  storeIdempotencyRecord,
+  idempotencyResponseHeaders,
+  mapIdempotencyError,
+} = await import("@/core/idempotency");
 
 let passed = 0;
 let failed = 0;
@@ -315,10 +323,82 @@ check("Money", "formatMinorMoney preserves USD cents ($1.99)", formatMinorMoney(
   try { assertTenantWriteActive({ ...db.tenant, status: "SUSPENDED" }); } catch { suspBlocked = true; }
   check("Security", "Suspended tenant blocked from writes", suspBlocked);
 
-  check("Security", "getCorsHeaders includes Vary: Origin", getCorsHeaders("https://erp.stacklyra.com")["Vary"] === "Origin");
+  check("Security", "getCorsHeaders includes Vary: Origin & Idempotency-Key", getCorsHeaders("https://erp.stacklyra.com")["Vary"] === "Origin" && getCorsHeaders("https://erp.stacklyra.com")["Access-Control-Allow-Headers"].includes("Idempotency-Key"));
   check("DBErrors", "23505 maps to 409 Conflict (not 503)", mapDataLayerError({ code: "23505" })?.status === 409);
   check("DBErrors", "22P02 maps to 400 Invalid Data (not 503)", mapDataLayerError({ code: "22P02" })?.status === 400);
   check("DBErrors", "ECONNREFUSED maps to 503 Unavailable", mapDataLayerError({ code: "ECONNREFUSED" })?.status === 503);
+}
+
+// ─── 6. Universal API Idempotency ───
+{
+  const reqHeader = new Request("https://erp.stacklyra.com/api/orders", {
+    method: "POST",
+    headers: { "Idempotency-Key": "win-pos-001", "X-Idempotency-Key": "fallback-002" },
+  });
+  check("Idempotency", "Idempotency-Key header takes precedence", extractIdempotencyKey(reqHeader, { idempotencyKey: "body-003" }) === "win-pos-001");
+
+  const reqXHeader = new Request("https://erp.stacklyra.com/api/orders", {
+    method: "POST",
+    headers: { "X-Idempotency-Key": "win-pos-002" },
+  });
+  check("Idempotency", "X-Idempotency-Key and body.idempotencyKey supported", extractIdempotencyKey(reqXHeader, {}) === "win-pos-002" && extractIdempotencyKey(new Request("https://erp.stacklyra.com/api/orders"), { idempotencyKey: "body-003" }) === "body-003" && extractIdempotencyKey(new Request("https://erp.stacklyra.com/api/orders"), {}) === undefined);
+
+  const badKeys = [
+    [new Request("https://erp.stacklyra.com/api/orders", { headers: { "Idempotency-Key": "has space" } }), {}],
+    [new Request("https://erp.stacklyra.com/api/orders", { headers: { "Idempotency-Key": "a".repeat(129) } }), {}],
+    [new Request("https://erp.stacklyra.com/api/orders", { headers: { "Idempotency-Key": "   " } }), {}],
+    [new Request("https://erp.stacklyra.com/api/orders"), { idempotencyKey: 12345 }],
+  ];
+  let allBadRejected = true;
+  for (const [req, body] of badKeys) {
+    try {
+      extractIdempotencyKey(req, body);
+      allBadRejected = false;
+    } catch (err) {
+      const mapped = mapIdempotencyError(err);
+      if (!mapped || mapped.status !== 400 || mapped.body.code !== "INVALID_IDEMPOTENCY_KEY") {
+        allBadRejected = false;
+      }
+    }
+  }
+  check("Idempotency", "Malformed keys rejected with 400 INVALID_IDEMPOTENCY_KEY", allBadRejected);
+
+  const fpA = computeRequestFingerprint({ b: 2, a: { y: 10, x: 5 }, idempotencyKey: "k-1" });
+  const fpB = computeRequestFingerprint({ a: { x: 5, y: 10 }, b: 2 });
+  const fpC = computeRequestFingerprint({ a: { x: 5, y: 11 }, b: 2 });
+  check("Idempotency", "Canonical SHA-256 fingerprint ignores key order & idempotencyKey", fpA === fpB && fpA !== fpC);
+
+  // In-memory mock TransactionContext for store/lookup/mismatch/v1-compat
+  const memStore = new Map();
+  const mockCtx = {
+    async findIdempotency(scope, key) {
+      return memStore.get(`${scope}::${key}`) ?? null;
+    },
+    async storeIdempotency(scope, key, responseStatus, responseBody) {
+      memStore.set(`${scope}::${key}`, { responseStatus, responseBody });
+    },
+  };
+
+  await storeIdempotencyRecord(mockCtx, "win-ord-42", "CREATE_ORDER:ten-1", 201, { order: { id: "ord-42" } }, fpA);
+  const hit = await lookupIdempotencyRecord(mockCtx, "win-ord-42", "CREATE_ORDER:ten-1", fpB);
+  check("Idempotency", "Exact replay returns stored v2 response payload", hit?.responseStatus === 201 && hit?.responseBody?.order?.id === "ord-42");
+
+  let mismatchStatus = 0;
+  let mismatchCode = "";
+  try {
+    await lookupIdempotencyRecord(mockCtx, "win-ord-42", "CREATE_ORDER:ten-1", fpC);
+  } catch (err) {
+    const mapped = mapIdempotencyError(err);
+    mismatchStatus = mapped?.status ?? 0;
+    mismatchCode = mapped?.body?.code ?? "";
+  }
+  check("Idempotency", "Key reuse with different payload throws 409 IDEMPOTENCY_KEY_REUSE_MISMATCH", mismatchStatus === 409 && mismatchCode === "IDEMPOTENCY_KEY_REUSE_MISMATCH");
+
+  memStore.set("CREATE_ORDER:ten-1::legacy-v1", { responseStatus: 201, responseBody: { order: { id: "ord-legacy" } } });
+  const legacyHit = await lookupIdempotencyRecord(mockCtx, "legacy-v1", "CREATE_ORDER:ten-1", fpA);
+  check("Idempotency", "Backwards-compatible with legacy v1 stored records", legacyHit?.responseBody?.order?.id === "ord-legacy");
+
+  check("Idempotency", "Replay header emitted only on replayed responses", idempotencyResponseHeaders(true)["X-Idempotent-Replayed"] === "true" && Object.keys(idempotencyResponseHeaders(false)).length === 0);
 }
 
 console.log(`\n=== ${passed} passed, ${failed} failed (total ${passed + failed}) ===`);

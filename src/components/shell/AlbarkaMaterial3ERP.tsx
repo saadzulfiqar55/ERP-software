@@ -502,7 +502,10 @@ export function AlbarkaMaterial3ERP({
       try {
         const res = await fetch(item.url, {
           method: item.method,
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            "Idempotency-Key": item.id,
+          },
           body: JSON.stringify(item.payload),
         });
         if (res.status === 401) {
@@ -551,9 +554,10 @@ export function AlbarkaMaterial3ERP({
   async function sendFastStateMutation(
     payload: Record<string, unknown>
   ): Promise<{ ok: boolean; queued: boolean; data?: Record<string, unknown>; error?: string }> {
+    const idemKey = `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       const entry: QueuedMutation = {
-        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: idemKey,
         url: "/api/state",
         method: "PUT",
         payload,
@@ -566,7 +570,10 @@ export function AlbarkaMaterial3ERP({
     try {
       const res = await fetch("/api/state", {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idemKey,
+        },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(30_000),
       });
@@ -596,7 +603,7 @@ export function AlbarkaMaterial3ERP({
         };
       }
       const entry: QueuedMutation = {
-        id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: idemKey,
         url: "/api/state",
         method: "PUT",
         payload,

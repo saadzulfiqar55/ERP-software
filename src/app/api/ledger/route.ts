@@ -11,7 +11,11 @@ import {
 import { buildScopedStateResponse } from "@/core/auth/state-scoper";
 import { mapDataLayerError, withTransaction } from "@/core/db";
 import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
   lookupIdempotencyRecord,
+  mapIdempotencyError,
   storeIdempotencyRecord,
 } from "@/core/idempotency";
 import { toMinorUnits } from "@/core/money";
@@ -57,24 +61,35 @@ export async function POST(request: Request) {
 
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
-    const idempotencyKey = body.idempotencyKey as string | undefined;
+    const idempotencyKey = extractIdempotencyKey(request, body);
+    const requestHash = idempotencyKey ? computeRequestFingerprint(body) : undefined;
+    const actionKey = typeof body.action === "string" && body.action.trim() ? body.action.trim() : "POST_VOUCHER";
 
     let actorRef: UserProfile | null = null;
+    let replayed = false;
 
     const { result, db } = await withTransaction(
       async (txDb, ctx) => {
         const actor = await assertActorPermission(txDb, "accounting:ledger:view");
         actorRef = actor;
         const tenantId = txDb.tenant.id;
+        const scope = `LEDGER_MUTATION:${tenantId}:${actionKey}`;
 
         const cached = await lookupIdempotencyRecord(
           ctx,
           idempotencyKey,
-          `LEDGER_MUTATION:${tenantId}`
+          scope,
+          requestHash
         );
         if (cached) {
+          replayed = true;
           return cached.responseBody;
         }
+
+        const commitAndRecord = async <T>(resPayload: T): Promise<T> => {
+          await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, resPayload, requestHash);
+          return resPayload;
+        };
 
         // 1. Toggle Fiscal Period Lock (`accounting:period:close`)
         if (body.action === "TOGGLE_FISCAL_PERIOD") {
@@ -134,7 +149,7 @@ export async function POST(request: Request) {
             entityId: targetKey,
             summary: `Toggled fiscal period lock for ${targetKey}.`,
           });
-          return { action: "TOGGLE_FISCAL_PERIOD" };
+          return commitAndRecord({ action: "TOGGLE_FISCAL_PERIOD" });
         }
 
         assertTenantFeature(
@@ -189,7 +204,7 @@ export async function POST(request: Request) {
             entityId: newParty.id,
             summary: `Opened Khata account "${newParty.name}" (${newParty.type}).`,
           });
-          return { party: newParty };
+          return commitAndRecord({ party: newParty });
         }
 
         // 3. Edit an existing Party Account (profile metadata only — balances can only change via vouchers)
@@ -246,7 +261,7 @@ export async function POST(request: Request) {
             entityId: updated.id,
             summary: `Updated Khata account "${updated.name}".`,
           });
-          return { party: updated };
+          return commitAndRecord({ party: updated });
         }
 
         // 4. Soft-Archive Party Account (`isArchived: true`)
@@ -254,7 +269,7 @@ export async function POST(request: Request) {
           await assertActorPermission(txDb, "accounting:journal:reverse");
           const targetPartyId = body.partyId as string;
           AccountingService.archivePartySoft(txDb, targetPartyId, actor);
-          return { archivedPartyId: targetPartyId };
+          return commitAndRecord({ archivedPartyId: targetPartyId });
         }
 
         // 5. Correct a posted voucher: reversal + new corrected voucher (never edited in place)
@@ -278,7 +293,7 @@ export async function POST(request: Request) {
             },
             actor
           );
-          return { entry: corrected, reversal, corrected };
+          return commitAndRecord({ entry: corrected, reversal, corrected });
         }
 
         // 6. Reverse a voucher. DELETE_ENTRY is kept for older clients and now also reverses:
@@ -293,7 +308,7 @@ export async function POST(request: Request) {
             actor,
             body.action === "DELETE_ENTRY" ? "voided" : undefined
           );
-          return { reversed: true, voided: body.action === "DELETE_ENTRY", reversal };
+          return commitAndRecord({ reversed: true, voided: body.action === "DELETE_ENTRY", reversal });
         }
 
         // 7. Default: Post Balanced Double-Entry Voucher
@@ -311,25 +326,24 @@ export async function POST(request: Request) {
           actor
         );
 
-        const resPayload = { entry };
-        await storeIdempotencyRecord(
-          ctx,
-          idempotencyKey,
-          `LEDGER_MUTATION:${tenantId}`,
-          200,
-          resPayload
-        );
-        return resPayload;
+        return commitAndRecord({ entry });
       },
       ["PARTIES", "LEDGER", "FISCAL_PERIODS", "IMMUTABLE_AUDIT_LOGS"],
       sessionTenantId
     );
 
-    return NextResponse.json({
-      ...((result as object) || {}),
-      db: buildScopedStateResponse(db, actorRef),
-    });
+    return NextResponse.json(
+      {
+        ...((result as object) || {}),
+        db: buildScopedStateResponse(db, actorRef),
+      },
+      { headers: idempotencyResponseHeaders(replayed) }
+    );
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     const dataLayer = mapDataLayerError(err);
     if (dataLayer) {
       return NextResponse.json(dataLayer.body, { status: dataLayer.status });

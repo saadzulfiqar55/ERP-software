@@ -4,6 +4,14 @@ import { assertActorPermission, resolveAuthenticatedTenantId } from "@/core/auth
 import { assertTenantMutationOrigin } from "@/lib/config";
 import { mapDataLayerError, withTransaction } from "@/core/db";
 import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
+  lookupIdempotencyRecord,
+  mapIdempotencyError,
+  storeIdempotencyRecord,
+} from "@/core/idempotency";
+import {
   assertTenantFeature,
   assertTenantProductQuota,
   assertTenantWriteActive,
@@ -77,6 +85,11 @@ export async function POST(request: Request) {
     const updateExisting = body.updateExisting !== false;
     const kind = body.kind;
     const defaultSegment = body.defaultSegment === "RETAIL" ? "RETAIL" : "RESTAURANT";
+    const idempotencyKey = extractIdempotencyKey(request, body as Record<string, unknown>);
+    const requestHash = idempotencyKey
+      ? computeRequestFingerprint({ kind, text, updateExisting, defaultSegment })
+      : undefined;
+    let replayed = false;
 
     // Parse CSV before acquiring the Postgres tenant advisory lock to minimize lock duration.
     const parsedStock = kind === "stock" ? parseStockImport(text) : null;
@@ -97,10 +110,22 @@ export async function POST(request: Request) {
     }
 
     const { result } = await withTransaction<ImportOutcome>(
-      async (txDb) => {
+      async (txDb, ctx) => {
         const actor = await assertActorPermission(txDb, "inventory:adjust");
         assertTenantWriteActive(txDb.tenant);
         const tenantId = txDb.tenant.id;
+        const scope = `INVENTORY_IMPORT:${tenantId}:${kind}`;
+        const cached = await lookupIdempotencyRecord(ctx, idempotencyKey, scope, requestHash);
+        if (cached) {
+          replayed = true;
+          const prev = cached.responseBody as ImportOutcome;
+          return {
+            ...prev,
+            ...(kind === "stock"
+              ? { stockMonitor: txDb.stockMonitor }
+              : { products: txDb.products.filter((p) => !p.isArchived) }),
+          };
+        }
         const now = new Date().toISOString();
 
         if (kind === "stock" && parsedStock) {
@@ -153,7 +178,9 @@ export async function POST(request: Request) {
             entityId: `import-${Date.now()}`,
             summary: `Bulk-imported material stock: ${created} added, ${updated} updated, ${skipped} skipped.`,
           });
-          return { created, updated, skipped, errors: [], warnings: parsedStock.warnings, stockMonitor: txDb.stockMonitor };
+          const summaryOutcome = { created, updated, skipped, errors: [], warnings: parsedStock.warnings };
+          await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, summaryOutcome, requestHash);
+          return { ...summaryOutcome, stockMonitor: txDb.stockMonitor };
         }
 
         assertTenantFeature(txDb.tenant, "inventory_catalog", "Inventory & Menu Catalog");
@@ -267,12 +294,16 @@ export async function POST(request: Request) {
           entityId: `import-${Date.now()}`,
           summary: `Bulk-imported catalog at ${now}: ${created} added, ${updated} updated, ${skipped} skipped.`,
         });
-        return {
+        const summaryOutcome = {
           created,
           updated,
           skipped,
           errors: [],
           warnings: parsed.warnings,
+        };
+        await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, summaryOutcome, requestHash);
+        return {
+          ...summaryOutcome,
           products: txDb.products.filter((p) => !p.isArchived),
         };
       },
@@ -287,8 +318,12 @@ export async function POST(request: Request) {
         { status: 422 }
       );
     }
-    return NextResponse.json(result);
+    return NextResponse.json(result, { headers: idempotencyResponseHeaders(replayed) });
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     if (err instanceof SaaSEntitlementError) {
       return NextResponse.json({ error: err.message, code: err.code }, { status: err.statusCode });
     }

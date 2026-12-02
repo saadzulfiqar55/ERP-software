@@ -10,6 +10,14 @@ import {
 } from "@/core/auth";
 import { buildScopedStateResponse } from "@/core/auth/state-scoper";
 import { mapDataLayerError, withTransaction } from "@/core/db";
+import {
+  computeRequestFingerprint,
+  extractIdempotencyKey,
+  idempotencyResponseHeaders,
+  lookupIdempotencyRecord,
+  mapIdempotencyError,
+  storeIdempotencyRecord,
+} from "@/core/idempotency";
 import { toMinorUnits } from "@/core/money";
 import {
   assertTenantFeature,
@@ -87,6 +95,8 @@ export async function PUT(request: Request) {
 
     const rawBody = await request.json();
     const body = sanitizeNoSqlPayload(rawBody);
+    const idempotencyKey = extractIdempotencyKey(request, body);
+    const requestHash = idempotencyKey ? computeRequestFingerprint(body) : undefined;
 
     // Network calls must not run while the tenant write lock is held — and only run if caller is platform admin.
     let dbPing: Awaited<ReturnType<typeof pingPostgresConnection>> | null = null;
@@ -101,12 +111,20 @@ export async function PUT(request: Request) {
     }
 
     let resolvedActor: UserProfile | null = null;
+    let replayed = false;
     const touchedSections = new Set<PostgresSyncSection>();
 
     const { db } = await withTransaction(
-      async (txDb) => {
+      async (txDb, ctx) => {
         assertTenantWriteActive(txDb.tenant);
         const tenantId = txDb.tenant.id;
+        const scope = `STATE_MUTATION:${tenantId}`;
+
+        const cached = await lookupIdempotencyRecord(ctx, idempotencyKey, scope, requestHash);
+        if (cached) {
+          replayed = true;
+          return true;
+        }
 
         if (body.praConfig) {
           const actor = await assertActorPermission(txDb, "settings:pra:manage");
@@ -564,6 +582,7 @@ export async function PUT(request: Request) {
           touchedSections.add("IMMUTABLE_AUDIT_LOGS");
         }
 
+        await storeIdempotencyRecord(ctx, idempotencyKey, scope, 200, { ok: true }, requestHash);
         return true;
       },
       Array.from(touchedSections),
@@ -572,8 +591,14 @@ export async function PUT(request: Request) {
 
     const actorForResponse =
       resolvedActor || (await tryResolveOptionalActor(db));
-    return NextResponse.json(buildScopedStateResponse(db, actorForResponse));
+    return NextResponse.json(buildScopedStateResponse(db, actorForResponse), {
+      headers: idempotencyResponseHeaders(replayed),
+    });
   } catch (err) {
+    const idemErr = mapIdempotencyError(err);
+    if (idemErr) {
+      return NextResponse.json(idemErr.body, { status: idemErr.status });
+    }
     const dataLayer = mapDataLayerError(err);
     if (dataLayer) {
       return NextResponse.json(dataLayer.body, { status: dataLayer.status });
