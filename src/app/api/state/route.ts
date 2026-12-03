@@ -27,6 +27,14 @@ import {
 import { sanitizeNoSqlPayload } from "@/core/validation";
 import { applyBrandingUpdate } from "@/core/saas/branding";
 import { findTenantStrict, getEnvDatabaseConfig, readDbAsync, readTenantAuthView } from "@/lib/db";
+import { encryptTenantSecret } from "@/lib/platform-crypto";
+import {
+  defaultCloudEndpointForAuthority,
+  isSafePublicHttpsEndpoint,
+  LOCAL_IMS_ENDPOINT,
+  resolveFiscalAuthority,
+  resolveFiscalMode,
+} from "@/lib/pra-client";
 import {
   normalizePostgresUri,
   pingPostgresConnection,
@@ -138,18 +146,75 @@ export async function PUT(request: Request) {
             }
             return n;
           };
-          // Preserve existing write-only apiToken when client submits blank string unless explicitly cleared.
+          const nextAuthority =
+            incoming.fiscalAuthority === "FBR_PAKISTAN" || incoming.fiscalAuthority === "PRA_PUNJAB"
+              ? incoming.fiscalAuthority
+              : resolveFiscalAuthority(txDb.praConfig);
+          const nextMode =
+            incoming.integrationMode === "SIMULATED" ||
+            incoming.integrationMode === "CLOUD_API" ||
+            incoming.integrationMode === "LOCAL_IMS"
+              ? incoming.integrationMode
+              : typeof incoming.praLiveMode === "boolean"
+              ? incoming.praLiveMode
+                ? "CLOUD_API"
+                : "SIMULATED"
+              : resolveFiscalMode(txDb.praConfig);
+
+          const rawCloudUrl =
+            incoming.imsEndpointUrl !== undefined
+              ? String(incoming.imsEndpointUrl || "").trim()
+              : txDb.praConfig.imsEndpointUrl;
+          const nextCloudUrl = rawCloudUrl || defaultCloudEndpointForAuthority(nextAuthority);
+          if (nextMode === "CLOUD_API" && !isSafePublicHttpsEndpoint(nextCloudUrl)) {
+            throw new Error(
+              "Cloud fiscal endpoint must be a public HTTPS URL (e.g. https://ims.pral.com.pk/ims/production/api/Live/PostData)."
+            );
+          }
+
+          const rawLocalUrl =
+            incoming.localImsUrl !== undefined
+              ? String(incoming.localImsUrl || "").trim()
+              : txDb.praConfig.localImsUrl || LOCAL_IMS_ENDPOINT;
+          const nextLocalUrl = rawLocalUrl || LOCAL_IMS_ENDPOINT;
+          if (
+            nextLocalUrl &&
+            !/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/[^\s]*)?$/i.test(nextLocalUrl)
+          ) {
+            throw new Error(
+              "Local IMS URL must point to localhost or 127.0.0.1 (e.g. http://localhost:8524/api/IMSFiscal/GetInvoiceNumberByModel)."
+            );
+          }
+
+          const rawPosFee =
+            incoming.posServiceFeePkr !== undefined
+              ? Number(incoming.posServiceFeePkr)
+              : txDb.praConfig.posServiceFeePkr ?? 0;
+          if (!Number.isFinite(rawPosFee) || rawPosFee < 0 || rawPosFee > 100) {
+            throw new Error("POS service fee must be between 0 and 100 PKR.");
+          }
+          const nextPosFee = Math.round(rawPosFee);
+
+          // Encrypt write-only apiToken at rest (AES-256-GCM); preserve existing when blank unless cleared.
           const nextApiToken = incoming.clearApiToken
             ? ""
             : typeof incoming.apiToken === "string" && incoming.apiToken.trim().length > 0
-            ? incoming.apiToken.trim()
-            : txDb.praConfig.apiToken;
+            ? encryptTenantSecret(incoming.apiToken.trim())
+            : txDb.praConfig.apiToken
+            ? encryptTenantSecret(txDb.praConfig.apiToken)
+            : "";
           const { hasApiToken: _omitHas, clearApiToken: _omitClear, ...safeIncoming } = incoming;
           void _omitHas;
           void _omitClear;
           txDb.praConfig = {
             ...txDb.praConfig,
             ...safeIncoming,
+            fiscalAuthority: nextAuthority,
+            integrationMode: nextMode,
+            praLiveMode: nextMode !== "SIMULATED",
+            imsEndpointUrl: nextCloudUrl,
+            localImsUrl: nextLocalUrl,
+            posServiceFeePkr: nextPosFee,
             apiToken: nextApiToken,
             cashTaxRate: clampRate(incoming.cashTaxRate, txDb.praConfig.cashTaxRate),
             cardTaxRate: clampRate(incoming.cardTaxRate, txDb.praConfig.cardTaxRate),
@@ -168,7 +233,7 @@ export async function PUT(request: Request) {
             action: "UPDATE",
             entityType: "PRAConfig",
             entityId: txDb.praConfig.posId || tenantId,
-            summary: `Updated PRA e-IMS parameters (Cash GST: ${txDb.praConfig.cashTaxRate}%, Card GST: ${txDb.praConfig.cardTaxRate}%).`,
+            summary: `Updated ${nextAuthority === "FBR_PAKISTAN" ? "FBR" : "PRA"} e-IMS settings (Mode: ${nextMode}, Cash GST: ${txDb.praConfig.cashTaxRate}%, Card GST: ${txDb.praConfig.cardTaxRate}%).`,
           });
           touchedSections.add("SETTINGS");
           touchedSections.add("IMMUTABLE_AUDIT_LOGS");

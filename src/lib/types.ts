@@ -300,6 +300,9 @@ export interface CartItem {
   notes?: string;
 }
 
+export type FiscalAuthority = "PRA_PUNJAB" | "FBR_PAKISTAN";
+export type FiscalIntegrationMode = "SIMULATED" | "CLOUD_API" | "LOCAL_IMS";
+
 export interface PRAConfig {
   restaurantName: string;
   branchName: string;
@@ -310,6 +313,14 @@ export interface PRAConfig {
   apiToken: string;
   /** Write-only indicator sent to clients instead of exposing the raw bearer secret. */
   hasApiToken?: boolean;
+  /** Tax authority: PRA Punjab (restaurants/services) or FBR Pakistan (Tier-1 retail). */
+  fiscalAuthority?: FiscalAuthority;
+  /** Fiscalization transport: SIMULATED preview, CLOUD_API (server-to-server), or LOCAL_IMS (Windows localhost:8524). */
+  integrationMode?: FiscalIntegrationMode;
+  /** Local PRA/FBR IMS Windows service URL (default http://localhost:8524/api/IMSFiscal/GetInvoiceNumberByModel). */
+  localImsUrl?: string;
+  /** Optional mandatory POS service fee in PKR (e.g. 1 PKR per fiscal invoice). */
+  posServiceFeePkr?: number;
   cashTaxRate: number;
   cardTaxRate: number;
   retailTaxRate: number;
@@ -327,6 +338,7 @@ export interface TaxBreakdown {
   totalSalesTax: number;
   effectiveTaxRateLabel: string;
   serviceCharge: number;
+  posServiceFee?: number;
   grandTotal: number;
   cashPortionTax: number;
   cardPortionTax: number;

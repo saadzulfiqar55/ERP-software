@@ -66,6 +66,43 @@ export function decryptSecret(sealed: string): string {
   }
 }
 
+const TENANT_SECRET_PREFIX = "enc:v1.";
+
+/**
+ * Encrypts per-tenant API secrets (e.g. PRA/FBR Bearer tokens) at rest with AES-256-GCM
+ * under a dedicated HKDF key (`tenant-secret-v1`). Idempotent if already sealed.
+ */
+export function encryptTenantSecret(plain: string): string {
+  const trimmed = String(plain || "").trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith(TENANT_SECRET_PREFIX)) return trimmed;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", deriveKey("tenant-secret-v1"), iv);
+  const enc = Buffer.concat([cipher.update(trimmed, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${TENANT_SECRET_PREFIX}${iv.toString("base64url")}.${tag.toString("base64url")}.${enc.toString("base64url")}`;
+}
+
+/**
+ * Decrypts a tenant API secret stored with `encryptTenantSecret`.
+ * Transparently returns legacy plaintext values (those without `enc:v1.` prefix).
+ */
+export function decryptTenantSecret(stored: string | undefined | null): string {
+  const trimmed = String(stored || "").trim();
+  if (!trimmed) return "";
+  if (!trimmed.startsWith(TENANT_SECRET_PREFIX)) return trimmed;
+  const rest = trimmed.slice(TENANT_SECRET_PREFIX.length);
+  const [iv, tag, data] = rest.split(".");
+  if (!iv || !tag || !data) return "";
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", deriveKey("tenant-secret-v1"), Buffer.from(iv, "base64url"));
+    decipher.setAuthTag(Buffer.from(tag, "base64url"));
+    return Buffer.concat([decipher.update(Buffer.from(data, "base64url")), decipher.final()]).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
 /** Opaque random token (session cookies). Only its hash is stored. */
 export function randomToken(bytes = 32): string {
   return crypto.randomBytes(bytes).toString("base64url");

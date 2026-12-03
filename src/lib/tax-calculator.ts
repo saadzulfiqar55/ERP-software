@@ -84,8 +84,17 @@ export function calculateSalesTax(
   const serviceCharge = includeServiceCharge
     ? Math.round(netAfterDiscount * (config.serviceChargePercent / 100))
     : 0;
+  const posServiceFee =
+    items.length > 0 &&
+    typeof config.posServiceFeePkr === "number" &&
+    Number.isFinite(config.posServiceFeePkr) &&
+    config.posServiceFeePkr > 0
+      ? Math.min(100, Math.round(config.posServiceFeePkr))
+      : 0;
 
-  const grandTotal = Math.round(netAfterDiscount + exclusiveTaxAdded + serviceCharge);
+  const grandTotal = Math.round(
+    netAfterDiscount + exclusiveTaxAdded + serviceCharge + posServiceFee
+  );
 
   // Split breakdown for PRA reporting
   let cashPortionTax = totalSalesTax;
@@ -114,6 +123,7 @@ export function calculateSalesTax(
     totalSalesTax,
     effectiveTaxRateLabel,
     serviceCharge,
+    ...(posServiceFee > 0 ? { posServiceFee } : {}),
     grandTotal,
     cashPortionTax,
     cardPortionTax,

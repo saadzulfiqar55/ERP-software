@@ -5,7 +5,12 @@ import { nextSequentialNumber } from "@/core/db";
 import { assertBalancedJournal, toMinorUnits } from "@/core/money";
 import { assertTenantFeature } from "@/core/saas/entitlements";
 import { DatabaseSchema } from "@/lib/db";
-import { buildPRAPayload, generatePRAInvoiceResponse } from "@/lib/pra-client";
+import {
+  buildFiscalQrPayload,
+  buildPRAPayload,
+  generatePRAInvoiceResponse,
+  resolveFiscalMode,
+} from "@/lib/pra-client";
 import { calculateSalesTax } from "@/lib/tax-calculator";
 import { CartItem, DoubleEntryLine, Order, PaymentMethod, UserProfile } from "@/lib/types";
 import { AccountingService } from "../accounting/accounting.service";
@@ -290,12 +295,46 @@ export const POSService = {
     assertBalancedJournal(saleJournalLines);
 
     const praPayload = buildPRAPayload(draftOrder, txDb.praConfig);
-    const fiscalResult = generatePRAInvoiceResponse(
+    let fiscalResult = generatePRAInvoiceResponse(
       usin,
       txDb.praConfig,
       draftOrder.taxBreakdown.grandTotal,
       draftOrder.taxBreakdown.totalSalesTax
     );
+
+    // If a native Windows POS client already fiscalized via local IMS.exe (localhost:8524)
+    // before syncing the order, accept the verified invoice number when LOCAL_IMS mode is active.
+    const localPra = body.localPraResult as
+      | { invoiceNumber?: unknown; responseCode?: unknown }
+      | undefined;
+    if (
+      resolveFiscalMode(txDb.praConfig) === "LOCAL_IMS" &&
+      localPra &&
+      typeof localPra.invoiceNumber === "string"
+    ) {
+      const cleanLocalInv = localPra.invoiceNumber.trim();
+      if (
+        /^[\x21-\x7E]{4,64}$/.test(cleanLocalInv) &&
+        !cleanLocalInv.startsWith("SIM-") &&
+        !cleanLocalInv.startsWith("PENDING-")
+      ) {
+        fiscalResult = {
+          praInvoiceNumber: cleanLocalInv,
+          praQrPayload: buildFiscalQrPayload(
+            cleanLocalInv,
+            true,
+            txDb.praConfig,
+            draftOrder.taxBreakdown.grandTotal,
+            draftOrder.taxBreakdown.totalSalesTax
+          ),
+          praSyncStatus: "SYNCED",
+          responseCode:
+            typeof localPra.responseCode === "string" && localPra.responseCode.trim()
+              ? localPra.responseCode.trim().slice(0, 32)
+              : "100",
+        };
+      }
+    }
 
     const newOrder: Order = {
       ...draftOrder,

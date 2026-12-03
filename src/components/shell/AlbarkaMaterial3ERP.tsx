@@ -63,6 +63,13 @@ import {
   UserRole,
 } from "@/lib/types";
 import { SAAS_PLANS } from "@/core/saas/entitlements";
+import {
+  defaultCloudEndpointForAuthority,
+  LOCAL_IMS_ENDPOINT,
+  PRA_CLOUD_ENDPOINT,
+  resolveFiscalAuthority,
+  resolveFiscalMode,
+} from "@/lib/pra-client";
 import { calculateSalesTax } from "@/lib/tax-calculator";
 import {
   ERP_BRAND_CONFIG,
@@ -172,7 +179,11 @@ const EMPTY_PRA_CONFIG: PRAConfig = {
   ntn: "",
   strn: "",
   posId: "",
-  imsEndpointUrl: "",
+  imsEndpointUrl: PRA_CLOUD_ENDPOINT,
+  localImsUrl: LOCAL_IMS_ENDPOINT,
+  fiscalAuthority: "PRA_PUNJAB",
+  integrationMode: "SIMULATED",
+  posServiceFeePkr: 0,
   apiToken: "",
   cashTaxRate: 16,
   cardTaxRate: 5,
@@ -306,6 +317,11 @@ export function AlbarkaMaterial3ERP({
     null
   );
   const [submittingOrder, setSubmittingOrder] = useState<boolean>(false);
+  const [praTesting, setPraTesting] = useState<boolean>(false);
+  const [praTestChecks, setPraTestChecks] = useState<
+    Array<{ label: string; ok: boolean; detail: string }> | null
+  >(null);
+  const [retryingPraOrderId, setRetryingPraOrderId] = useState<string | null>(null);
 
   // Standalone Sales Tax Calculator & Shift Float state
   const [openingFloatInput, setOpeningFloatInput] = useState<string>("0");
@@ -1617,12 +1633,71 @@ export function AlbarkaMaterial3ERP({
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setPraConfig(data.praConfig);
-        notifySaved("PRA e-IMS settings & GST rates saved.");
+        setPraTestChecks(null);
+        notifySaved("Fiscal e-IMS settings & GST rates saved.");
       } else {
         notifySaved(data.error || "Failed to save PRA settings.");
       }
     } catch {
       notifySaved("Network error while saving PRA settings.");
+    }
+  }
+
+  async function handleTestPraConnection() {
+    setPraTesting(true);
+    setPraTestChecks(null);
+    try {
+      const res = await fetch("/api/orders/pra-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "TEST_CONNECTION" }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.checks)) {
+        setPraTestChecks(data.checks);
+        notifySaved(
+          data.ok
+            ? "Fiscal configuration & gateway reachability verified."
+            : "Review the highlighted fiscal configuration items below."
+        );
+      } else {
+        notifySaved(data.error || "Failed to test fiscal connection.");
+      }
+    } catch {
+      notifySaved("Network error while testing fiscal connection.");
+    } finally {
+      setPraTesting(false);
+    }
+  }
+
+  async function handleRetryPraOrder(orderId: string) {
+    setRetryingPraOrderId(orderId);
+    try {
+      const res = await fetch("/api/orders/pra-sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "RETRY_CLOUD", orderId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.order) {
+        setOrders((prev) =>
+          prev.map((o) => (o.id === data.order.id ? data.order : o))
+        );
+        if (data.order.praSyncStatus === "SYNCED") {
+          notifySaved(`Fiscalized! Official # ${data.order.praInvoiceNumber}`);
+        } else {
+          notifySaved(
+            data.fiscalResult?.errorMessage ||
+              `Fiscal status: ${data.order.praSyncStatus}`
+          );
+        }
+      } else {
+        notifySaved(data.error || "Could not retry fiscal sync.");
+      }
+    } catch {
+      notifySaved("Network error while retrying fiscal sync.");
+    } finally {
+      setRetryingPraOrderId(null);
     }
   }
 
@@ -3812,13 +3887,29 @@ export function AlbarkaMaterial3ERP({
                             PKR {ord.taxBreakdown.grandTotal.toLocaleString()}
                           </td>
                           <td className="py-3.5 px-4 text-right">
-                            <Button
-                              variant="tonal"
-                              size="sm"
-                              onClick={() => setActiveReceiptOrder(ord)}
-                            >
-                              Receipt & QR
-                            </Button>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              {(ord.praSyncStatus === "PENDING_OFFLINE" ||
+                                ord.praSyncStatus === "FAILED") &&
+                                resolveFiscalMode(praConfig) === "CLOUD_API" && (
+                                  <Button
+                                    variant="outlined"
+                                    size="sm"
+                                    disabled={retryingPraOrderId === ord.id}
+                                    onClick={() => handleRetryPraOrder(ord.id)}
+                                  >
+                                    {retryingPraOrderId === ord.id
+                                      ? "Syncing…"
+                                      : "Retry PRA"}
+                                  </Button>
+                                )}
+                              <Button
+                                variant="tonal"
+                                size="sm"
+                                onClick={() => setActiveReceiptOrder(ord)}
+                              >
+                                Receipt & QR
+                              </Button>
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -5144,52 +5235,117 @@ export function AlbarkaMaterial3ERP({
                 </div>
               )}
 
-              {settingsSubTab === "PRA_INTEGRATION" && canManagePra && (
+              {settingsSubTab === "PRA_INTEGRATION" && canManagePra && (() => {
+                const activeAuthority = resolveFiscalAuthority(praConfig);
+                const activeMode = resolveFiscalMode(praConfig);
+                const isCloudReady =
+                  activeMode === "CLOUD_API" &&
+                  Boolean(praConfig.posId?.trim()) &&
+                  Boolean(praConfig.hasApiToken || praConfig.apiToken?.trim());
+                const isLocalReady =
+                  activeMode === "LOCAL_IMS" && Boolean(praConfig.posId?.trim());
+                const statusLabel = isCloudReady
+                  ? `${activeAuthority === "FBR_PAKISTAN" ? "FBR" : "PRA"} Cloud Live`
+                  : isLocalReady
+                  ? "Local IMS (Windows :8524)"
+                  : activeMode === "SIMULATED"
+                  ? "Sandbox Preview"
+                  : "Setup Incomplete";
+                const statusVariant =
+                  isCloudReady || isLocalReady
+                    ? "success"
+                    : activeMode === "SIMULATED"
+                    ? "neutral"
+                    : "warning";
+
+                return (
                 <Card className="space-y-5">
-                  <div className="flex items-center justify-between">
-                    <h2 className="text-base font-semibold text-md-on-surface">
-                      Punjab Revenue Authority (PRA) e-IMS fiscal parameters
-                    </h2>
-                    <StatusChip
-                      label={
-                        praConfig.praLiveMode &&
-                        praConfig.posId &&
-                        (praConfig.hasApiToken || praConfig.apiToken)
-                          ? "Live e-IMS Configured"
-                          : "Local Fiscal / Sandbox"
-                      }
-                      variant={
-                        praConfig.praLiveMode &&
-                        praConfig.posId &&
-                        (praConfig.hasApiToken || praConfig.apiToken)
-                          ? "success"
-                          : "warning"
-                      }
-                    />
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div>
+                      <h2 className="text-base font-semibold text-md-on-surface">
+                        PRA Punjab &amp; FBR Pakistan e-IMS Fiscal Integration
+                      </h2>
+                      <p className="text-xs text-md-on-surface-variant mt-0.5">
+                        Connect your restaurant or retail branch directly via PRAL/FBR Cloud API or your counter PC&apos;s local PRA IMS.exe service.
+                      </p>
+                    </div>
+                    <StatusChip label={statusLabel} variant={statusVariant} />
                   </div>
-                  <form onSubmit={handleSavePraConfig} className="space-y-4">
+
+                  <form onSubmit={handleSavePraConfig} className="space-y-5">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-md-on-surface-variant">
+                          Tax Authority
+                        </label>
+                        <SegmentedButton
+                          value={activeAuthority}
+                          onChange={(nextAuth) => {
+                            const prevDefault = defaultCloudEndpointForAuthority(activeAuthority);
+                            const nextDefault = defaultCloudEndpointForAuthority(nextAuth);
+                            const shouldUpdateUrl =
+                              !praConfig.imsEndpointUrl ||
+                              praConfig.imsEndpointUrl.trim() === prevDefault;
+                            setPraConfig({
+                              ...praConfig,
+                              fiscalAuthority: nextAuth,
+                              imsEndpointUrl: shouldUpdateUrl
+                                ? nextDefault
+                                : praConfig.imsEndpointUrl,
+                            });
+                          }}
+                          options={[
+                            { value: "PRA_PUNJAB", label: "PRA Punjab" },
+                            { value: "FBR_PAKISTAN", label: "FBR Pakistan" },
+                          ]}
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-medium text-md-on-surface-variant">
+                          Fiscalization Mode
+                        </label>
+                        <SegmentedButton
+                          value={activeMode}
+                          onChange={(nextMode) =>
+                            setPraConfig({
+                              ...praConfig,
+                              integrationMode: nextMode,
+                              praLiveMode: nextMode !== "SIMULATED",
+                            })
+                          }
+                          options={[
+                            { value: "SIMULATED", label: "Simulated" },
+                            { value: "CLOUD_API", label: "Cloud API" },
+                            { value: "LOCAL_IMS", label: "Local IMS" },
+                          ]}
+                        />
+                      </div>
+                    </div>
+
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                       <OutlinedTextField
                         label="Branch / Outlet Name"
                         value={praConfig.branchName}
-                        placeholder="e.g. Main Branch, Gulberg"
+                        placeholder="e.g. Main Branch, Gujranwala"
                         onChange={(v) => setPraConfig({ ...praConfig, branchName: v })}
                       />
                       <OutlinedTextField
-                        label="Official PRA POS ID"
+                        label={`Official ${activeAuthority === "FBR_PAKISTAN" ? "FBR" : "PRA"} POS ID (Numeric)`}
                         mono
                         value={praConfig.posId}
+                        placeholder="e.g. 172692"
                         onChange={(v) => setPraConfig({ ...praConfig, posId: v })}
                       />
                       <OutlinedTextField
-                        label="Business NTN"
+                        label="Business NTN / PNTN"
                         mono
                         value={praConfig.ntn}
-                        placeholder="e.g. 1234567-8"
+                        placeholder="e.g. P1538087-4"
                         onChange={(v) => setPraConfig({ ...praConfig, ntn: v })}
                       />
                       <OutlinedTextField
-                        label="Sales Tax Registration (STRN / PNTN)"
+                        label="Sales Tax Registration (STRN)"
                         mono
                         value={praConfig.strn}
                         placeholder="e.g. 32-77-8761-123-45"
@@ -5208,51 +5364,118 @@ export function AlbarkaMaterial3ERP({
                         }
                       />
                       <OutlinedTextField
-                        label="PRA API Bearer Token"
-                        type="password"
+                        label="Mandatory POS Service Fee (PKR)"
+                        type="number"
                         mono
-                        value={praConfig.apiToken}
-                        placeholder={
-                          praConfig.hasApiToken
-                            ? "Configured (leave blank to keep)"
-                            : "Enter PRA e-IMS bearer token"
-                        }
-                        helperText={
-                          praConfig.hasApiToken
-                            ? "Stored securely on the server (write-only)."
-                            : undefined
-                        }
+                        value={praConfig.posServiceFeePkr ?? 0}
+                        helperText="Set to 1 for standard PKR 1 FBR/PRA POS fee, or 0 to omit."
                         onChange={(v) =>
-                          setPraConfig({ ...praConfig, apiToken: v })
+                          setPraConfig({
+                            ...praConfig,
+                            posServiceFeePkr: Math.max(0, Math.min(100, Math.round(Number(v) || 0))),
+                          })
                         }
                       />
-                      <div className="sm:col-span-2">
-                        <OutlinedTextField
-                          label="PRA IMS Endpoint URL"
-                          mono
-                          value={praConfig.imsEndpointUrl}
-                          onChange={(v) =>
-                            setPraConfig({ ...praConfig, imsEndpointUrl: v })
-                          }
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <Switch
-                          checked={Boolean(praConfig.praLiveMode)}
-                          onChange={(checked) =>
-                            setPraConfig({ ...praConfig, praLiveMode: checked })
-                          }
-                          label="Enable PRA Live e-IMS Mode"
-                          helperText="When off, invoices are marked as Sandbox Preview instead of live fiscalized."
-                        />
-                      </div>
+
+                      {activeMode === "CLOUD_API" && (
+                        <>
+                          <div className="sm:col-span-2">
+                            <OutlinedTextField
+                              label={`${activeAuthority === "FBR_PAKISTAN" ? "FBR" : "PRAL"} Cloud API Endpoint (HTTPS)`}
+                              mono
+                              value={
+                                praConfig.imsEndpointUrl ||
+                                defaultCloudEndpointForAuthority(activeAuthority)
+                              }
+                              helperText="Server-to-server HTTPS dispatch from StackLyra Cloud (works on all web, tablet & Windows devices)."
+                              onChange={(v) =>
+                                setPraConfig({ ...praConfig, imsEndpointUrl: v })
+                              }
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <OutlinedTextField
+                              label={`${activeAuthority === "FBR_PAKISTAN" ? "FBR" : "PRA / PRAL"} Cloud API Bearer Token`}
+                              type="password"
+                              mono
+                              value={praConfig.apiToken}
+                              placeholder={
+                                praConfig.hasApiToken
+                                  ? "Encrypted on server (leave blank to keep)"
+                                  : "Paste Bearer token issued by PRA / PRAL / FBR"
+                              }
+                              helperText={
+                                praConfig.hasApiToken
+                                  ? "AES-256-GCM encrypted at rest on the server (write-only)."
+                                  : "Required for Cloud API mode."
+                              }
+                              onChange={(v) =>
+                                setPraConfig({ ...praConfig, apiToken: v })
+                              }
+                            />
+                          </div>
+                        </>
+                      )}
+
+                      {activeMode === "LOCAL_IMS" && (
+                        <div className="sm:col-span-2 space-y-2">
+                          <OutlinedTextField
+                            label="Local PRA / FBR IMS.exe Endpoint URL"
+                            mono
+                            value={praConfig.localImsUrl || LOCAL_IMS_ENDPOINT}
+                            helperText="Called directly by the StackLyra Windows POS App on your counter PC. Works offline; no Bearer token needed."
+                            onChange={(v) =>
+                              setPraConfig({ ...praConfig, localImsUrl: v })
+                            }
+                          />
+                        </div>
+                      )}
                     </div>
-                    <Button type="submit" variant="filled">
-                      Save PRA settings
-                    </Button>
+
+                    {praTestChecks && (
+                      <div className="rounded-2xl border border-md-outline-variant bg-md-surface-container-low p-3.5 space-y-2 text-xs">
+                        <div className="font-semibold text-md-on-surface">
+                          Fiscal Connection Check
+                        </div>
+                        {praTestChecks.map((c) => (
+                          <div
+                            key={c.label}
+                            className="flex items-start justify-between gap-3"
+                          >
+                            <span className="font-medium text-md-on-surface">
+                              {c.ok ? "✓" : "✕"} {c.label}
+                            </span>
+                            <span
+                              className={
+                                c.ok
+                                  ? "text-md-on-surface-variant font-mono text-right"
+                                  : "text-md-error font-mono text-right"
+                              }
+                            >
+                              {c.detail}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <Button type="submit" variant="filled">
+                        Save fiscal settings
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="tonal"
+                        disabled={praTesting}
+                        onClick={handleTestPraConnection}
+                      >
+                        {praTesting ? "Testing…" : "Test saved connection"}
+                      </Button>
+                    </div>
                   </form>
                 </Card>
-              )}
+                );
+              })()}
 
               {settingsSubTab === "TAX_RULES" && canManagePra && (
                 <Card className="space-y-5">

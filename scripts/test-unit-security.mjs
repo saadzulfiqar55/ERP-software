@@ -14,7 +14,14 @@ const crypto = await import("node:crypto");
 const { toMinorUnits, fromMinorUnits, addMinor, assertBalancedJournal } = await import("@/core/money");
 const { formatMinorMoney } = await import("@/lib/format");
 const { calculateSalesTax } = await import("@/lib/tax-calculator");
-const { buildPRAPayload, generatePRAInvoiceResponse } = await import("@/lib/pra-client");
+const {
+  buildPRAPayload,
+  buildFiscalQrPayload,
+  generatePRAInvoiceResponse,
+  isSafePublicHttpsEndpoint,
+  PRA_CLOUD_ENDPOINT,
+  FBR_CLOUD_ENDPOINT,
+} = await import("@/lib/pra-client");
 const { POSService } = await import("@/modules/pos/pos.service");
 const { AccountingService } = await import("@/modules/accounting/accounting.service");
 const { assertSafeProductImageUrl, normalizeProductVariants } = await import("@/modules/inventory/inventory.service");
@@ -23,7 +30,16 @@ const { PurchasingService } = await import("@/modules/purchasing/purchasing.serv
 const { signJwt, verifyJwt } = await import("@/lib/auth-jwt");
 const { hashPassword, verifyPassword, hashPin, verifyPin, migrateLegacyPins } = await import("@/lib/password");
 const { generateTotpSecret, totpCodeAt, verifyTotp, currentTotpStep } = await import("@/lib/totp");
-const { encryptSecret, decryptSecret, signPayload, verifyPayload, generateRecoveryCodes, hashRecoveryCode } = await import("@/lib/platform-crypto");
+const {
+  encryptSecret,
+  decryptSecret,
+  encryptTenantSecret,
+  decryptTenantSecret,
+  signPayload,
+  verifyPayload,
+  generateRecoveryCodes,
+  hashRecoveryCode,
+} = await import("@/lib/platform-crypto");
 const { applyBrandingUpdate } = await import("@/core/saas/branding");
 const { sanitizeNoSqlPayload } = await import("@/core/validation");
 const { assertTenantWriteActive, buildTenantSubscription, hasTenantFeature } = await import("@/core/saas/entitlements");
@@ -399,6 +415,102 @@ check("Money", "formatMinorMoney preserves USD cents ($1.99)", formatMinorMoney(
   check("Idempotency", "Backwards-compatible with legacy v1 stored records", legacyHit?.responseBody?.order?.id === "ord-legacy");
 
   check("Idempotency", "Replay header emitted only on replayed responses", idempotencyResponseHeaders(true)["X-Idempotent-Replayed"] === "true" && Object.keys(idempotencyResponseHeaders(false)).length === 0);
+}
+
+// ─── 7. Multi-Tenant PRA Punjab & FBR Pakistan Integration ───
+{
+  const { db, admin } = makeFixtureDb();
+  db.praConfig.posId = "172692";
+  db.praConfig.fiscalAuthority = "PRA_PUNJAB";
+  db.praConfig.integrationMode = "LOCAL_IMS";
+  db.praConfig.praLiveMode = true;
+
+  const sampleOrder = {
+    id: "ord-pra-1",
+    invoiceNumber: "CI-2026-0001",
+    usin: "USIN-2026-0001",
+    createdAt: "2026-12-04T01:00:00.000Z",
+    orderType: "DINE_IN",
+    items: [{ cartItemId: "c1", productId: "p-food", code: "F1", name: "Biryani", nameUrdu: "", segment: "RESTAURANT", kitchenStation: "MAIN_KITCHEN", variantId: "v1", variantName: "Full", unitPrice: 1000, quantity: 1, taxMode: "EXCLUSIVE", taxRateSnapshot: 16 }],
+    discountAmount: 0,
+    serviceCharge: 0,
+    paymentMethod: "CASH",
+    cashPaid: 1160,
+    cardPaid: 0,
+    changeReturned: 0,
+    taxBreakdown: { grossSubtotal: 1000, discountAmount: 0, taxableAmount: 1000, exemptAmount: 0, inclusiveTaxExtracted: 0, exclusiveTaxAdded: 160, totalSalesTax: 160, effectiveTaxRateLabel: "16%", serviceCharge: 0, grandTotal: 1160, cashPortionTax: 160, cardPortionTax: 0 },
+    cashierName: "Owner",
+  };
+
+  const p1 = buildPRAPayload(sampleOrder, db.praConfig);
+  const p3 = buildPRAPayload(sampleOrder, db.praConfig, { invoiceType: 3, refUsin: "USIN-2026-0001" });
+  check("PRA/FBR", "POSID is numeric Int32 & Credit Note sets InvoiceType 3 + RefUSIN", typeof p1.POSID === "number" && p1.POSID === 172692 && p3.InvoiceType === 3 && p3.RefUSIN === "USIN-2026-0001" && p3.Items[0].InvoiceType === 3);
+
+  check(
+    "PRA/FBR",
+    "QR encodes raw official InvoiceNumber when synced & empty when pending",
+    buildFiscalQrPayload("17269226120400001", true, db.praConfig, 1160, 160) === "17269226120400001" &&
+      buildFiscalQrPayload("PENDING-172692-0001", false, db.praConfig, 1160, 160) === ""
+  );
+
+  check(
+    "PRA/FBR",
+    "Cloud endpoint SSRF guard allows PRAL/FBR HTTPS & blocks loopback/private",
+    isSafePublicHttpsEndpoint(PRA_CLOUD_ENDPOINT) &&
+      isSafePublicHttpsEndpoint(FBR_CLOUD_ENDPOINT) &&
+      !isSafePublicHttpsEndpoint("http://localhost:8524/api/IMSFiscal/GetInvoiceNumberByModel") &&
+      !isSafePublicHttpsEndpoint("https://127.0.0.1/steal") &&
+      !isSafePublicHttpsEndpoint("https://169.254.169.254/latest/meta-data") &&
+      !isSafePublicHttpsEndpoint("https://10.0.0.5/internal")
+  );
+
+  const sealedTok = encryptTenantSecret("pra-live-secret-token-xyz");
+  check(
+    "PRA/FBR",
+    "Tenant Bearer token AES-256-GCM encryption at rest & legacy plaintext compat",
+    sealedTok.startsWith("enc:v1.") &&
+      sealedTok !== "pra-live-secret-token-xyz" &&
+      encryptTenantSecret(sealedTok) === sealedTok &&
+      decryptTenantSecret(sealedTok) === "pra-live-secret-token-xyz" &&
+      decryptTenantSecret("legacy-plain-tok") === "legacy-plain-tok"
+  );
+
+  const tbWithFee = calculateSalesTax(sampleOrder.items, "CASH", 0, { ...db.praConfig, posServiceFeePkr: 1 });
+  check("PRA/FBR", "Optional Rs. 1 POS Service Fee added cleanly to grandTotal", tbWithFee.posServiceFee === 1 && tbWithFee.grandTotal === 1161);
+
+  const localSale = POSService.completeSaleTransaction(
+    db,
+    {
+      orderType: "DINE_IN",
+      paymentMethod: "CASH",
+      cashPaid: 2500,
+      items: [{ cartItemId: "c1", productId: "prod-karahi", variantId: "var-full", quantity: 1 }],
+      localPraResult: { invoiceNumber: "172692261204000099", responseCode: "100" },
+    },
+    admin
+  );
+  check(
+    "PRA/FBR",
+    "LOCAL_IMS mode accepts verified IMS.exe invoiceNumber as SYNCED + raw QR",
+    localSale.order.praSyncStatus === "SYNCED" &&
+      localSale.order.praInvoiceNumber === "172692261204000099" &&
+      localSale.order.praQrPayload === "172692261204000099"
+  );
+
+  db.praConfig.integrationMode = "SIMULATED";
+  db.praConfig.praLiveMode = false;
+  const simSale = POSService.completeSaleTransaction(
+    db,
+    {
+      orderType: "DINE_IN",
+      paymentMethod: "CASH",
+      cashPaid: 2500,
+      items: [{ cartItemId: "c2", productId: "prod-karahi", variantId: "var-full", quantity: 1 }],
+      localPraResult: { invoiceNumber: "172692261204000999", responseCode: "100" },
+    },
+    admin
+  );
+  check("PRA/FBR", "SIMULATED mode ignores forged localPraResult", simSale.order.praSyncStatus === "SIMULATED");
 }
 
 console.log(`\n=== ${passed} passed, ${failed} failed (total ${passed + failed}) ===`);

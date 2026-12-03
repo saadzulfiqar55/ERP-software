@@ -4,7 +4,7 @@ import { kitchenStationLabel } from "@/lib/kitchen-stations";
 import React, { useEffect, useState } from "react";
 import QRCode from "qrcode";
 import { Order, PRAConfig } from "@/lib/types";
-import { buildPRAPayload } from "@/lib/pra-client";
+import { buildPRAPayload, resolveFiscalAuthority } from "@/lib/pra-client";
 import { CheckCircle2, Printer, X } from "lucide-react";
 import { Button, SegmentedButton, StatusChip } from "@/components/ui/m3";
 
@@ -112,6 +112,16 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
 
   const praPayload = buildPRAPayload(order, praConfig);
   const badge = praStatusBadge(order.praSyncStatus);
+  const authority = resolveFiscalAuthority(praConfig);
+  const authorityShort = authority === "FBR_PAKISTAN" ? "FBR" : "PRA";
+  const authorityTitle =
+    authority === "FBR_PAKISTAN"
+      ? "Federal Board of Revenue (FBR POS)"
+      : "Punjab Revenue Authority (e-IMS)";
+  const verifyFooter =
+    authority === "FBR_PAKISTAN"
+      ? "Verify via FBR TaxAsaan App or SMS 9966"
+      : "Verify via PRA Sahulat App or e.pra.punjab.gov.pk";
 
   const stationGroups = order.items.reduce<Record<string, typeof order.items>>((acc, item) => {
     const key = item.kitchenStation;
@@ -254,9 +264,21 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
                   <span>PKR {order.taxBreakdown.taxableAmount.toLocaleString()}</span>
                 </div>
                 <div className="flex justify-between font-medium">
-                  <span>PRA GST ({order.taxBreakdown.effectiveTaxRateLabel}):</span>
+                  <span>{authorityShort} GST ({order.taxBreakdown.effectiveTaxRateLabel}):</span>
                   <span>PKR {order.taxBreakdown.totalSalesTax.toLocaleString()}</span>
                 </div>
+                {order.taxBreakdown.serviceCharge > 0 && (
+                  <div className="flex justify-between">
+                    <span>Service Charge:</span>
+                    <span>PKR {order.taxBreakdown.serviceCharge.toLocaleString()}</span>
+                  </div>
+                )}
+                {(order.taxBreakdown.posServiceFee ?? 0) > 0 && (
+                  <div className="flex justify-between">
+                    <span>POS Service Fee:</span>
+                    <span>PKR {(order.taxBreakdown.posServiceFee ?? 0).toLocaleString()}</span>
+                  </div>
+                )}
                 <div className="flex justify-between text-sm font-bold border-t border-md-on-surface pt-1.5 mt-1">
                   <span>NET PAYABLE:</span>
                   <span>PKR {order.taxBreakdown.grandTotal.toLocaleString()}</span>
@@ -265,15 +287,15 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
 
               <div className="pt-3 text-center space-y-1.5">
                 <div className="text-[11px] font-bold uppercase">
-                  Punjab Revenue Authority (e-IMS)
+                  {authorityTitle}
                 </div>
                 <div className="bg-md-primary-container text-md-on-primary-container py-1 px-2 font-bold text-[11px] rounded">
-                  PRA INV #: {order.praInvoiceNumber}
+                  {authorityShort} INV #: {order.praInvoiceNumber}
                 </div>
                 <div className="py-1.5">
                   <PRAQrMatrix value={order.praQrPayload} />
                 </div>
-                <div className="text-[10px]">Verify invoice online at e.pra.punjab.gov.pk</div>
+                <div className="text-[10px]">{verifyFooter}</div>
               </div>
             </div>
           )}

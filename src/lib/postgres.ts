@@ -1,6 +1,6 @@
 import postgres, { Sql } from "postgres";
 import type { DatabaseSchema } from "./db";
-import type { TenantOrganization } from "./types";
+import type { Order, TenantOrganization } from "./types";
 
 /**
  * PostgreSQL tenant store for StackLyra ERP (Supabase Transaction Pooler `:6543`).
@@ -553,13 +553,30 @@ const SCHEMA_DDL = [
      credit_minor = COALESCE((payload->>'creditMinor')::numeric, round(COALESCE((payload->>'credit')::numeric, 0) * 100))::bigint,
      voucher_no = COALESCE(payload->>'voucherNo', '')
    WHERE debit_minor IS NULL`,
-  // ---- v8: append-only protection on fiscalized POS orders --------------------------------
+  // ---- v10: append-only protection on fiscalized POS orders with tamper-proof PRA stamp ----
   `CREATE OR REPLACE FUNCTION stacklyra_orders_append_only() RETURNS trigger AS $fn$
    BEGIN
      IF TG_OP = 'DELETE' AND current_setting('stacklyra.erase_tenant', true) = OLD.tenant_id THEN
        RETURN OLD;
      END IF;
      IF TG_OP = 'UPDATE' AND jsonb_typeof(OLD.payload) = 'string' THEN
+       RETURN NEW;
+     END IF;
+     -- Allow stamping official PRA/FBR fiscal numbers ONLY while order is not yet SYNCED,
+     -- and ONLY when all financial columns and non-PRA payload fields remain byte-for-byte unchanged.
+     IF TG_OP = 'UPDATE'
+        AND current_setting('stacklyra.pra_stamp', true) = OLD.id
+        AND COALESCE(OLD.payload->>'praSyncStatus', '') <> 'SYNCED'
+        AND NEW.id = OLD.id
+        AND NEW.tenant_id = OLD.tenant_id
+        AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at
+        AND NEW.invoice_number IS NOT DISTINCT FROM OLD.invoice_number
+        AND NEW.grand_total_minor IS NOT DISTINCT FROM OLD.grand_total_minor
+        AND NEW.tax_minor IS NOT DISTINCT FROM OLD.tax_minor
+        AND NEW.payment_method IS NOT DISTINCT FROM OLD.payment_method
+        AND (OLD.payload - 'praInvoiceNumber' - 'praQrPayload' - 'praSyncStatus' - 'praResponseCode')
+          = (NEW.payload - 'praInvoiceNumber' - 'praQrPayload' - 'praSyncStatus' - 'praResponseCode')
+     THEN
        RETURN NEW;
      END IF;
      RAISE EXCEPTION 'Fiscalized POS orders are append-only (attempted %).', TG_OP
@@ -581,7 +598,7 @@ const SCHEMA_DDL = [
  * Bump when SCHEMA_DDL changes. A cold start only reads this number (one query); the DDL,
  * one-time repairs and back-fills run once per version, not on every server instance.
  */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 10;
 
 async function readSchemaVersion(q: Queryable): Promise<number> {
   try {
@@ -1516,6 +1533,63 @@ export async function isKnownTimeZone(q: Queryable, tz: string): Promise<boolean
   if (!/^[A-Za-z0-9_+\-/]{1,64}$/.test(tz)) return false;
   const rows = await run(q, `SELECT 1 FROM pg_timezone_names WHERE name = $1 LIMIT 1`, [tz]);
   return rows.length > 0;
+}
+
+/** Reads a single POS order by tenant & ID (even if older than the 50-row recent window). */
+export async function readOrderById(
+  q: Queryable,
+  tenantId: string,
+  orderId: string
+): Promise<Order | null> {
+  const rows = await run<{ payload: unknown }[]>(
+    q,
+    `SELECT payload FROM stacklyra_orders WHERE tenant_id = $1 AND id = $2 LIMIT 1`,
+    [tenantId, orderId]
+  );
+  if (!rows.length) return null;
+  const raw = rows[0].payload;
+  return (typeof raw === "string" ? JSON.parse(raw) : raw) as Order;
+}
+
+/**
+ * Safely stamps PRA/FBR fiscalization metadata onto a non-synced POS order.
+ * Enforced at the Postgres trigger level (`stacklyra.pra_stamp`) so financial amounts,
+ * items, and taxes can never be modified and already-SYNCED orders remain immutable.
+ */
+export async function stampOrderFiscalResult(
+  sql: Sql,
+  tenantId: string,
+  orderId: string,
+  patch: {
+    praInvoiceNumber: string;
+    praQrPayload: string;
+    praSyncStatus: Order["praSyncStatus"];
+    praResponseCode?: string;
+  }
+): Promise<Order | null> {
+  return sql.begin(async (tx) => {
+    await run(tx, `SELECT set_config('stacklyra.pra_stamp', $1, true)`, [orderId]);
+    const existing = await readOrderById(tx, tenantId, orderId);
+    if (!existing) return null;
+    if (existing.praSyncStatus === "SYNCED") {
+      return existing;
+    }
+    const updated: Order = {
+      ...existing,
+      praInvoiceNumber: patch.praInvoiceNumber,
+      praQrPayload: patch.praQrPayload,
+      praSyncStatus: patch.praSyncStatus,
+      ...(patch.praResponseCode !== undefined ? { praResponseCode: patch.praResponseCode } : {}),
+    };
+    await run(
+      tx,
+      `UPDATE stacklyra_orders
+          SET payload = $3::jsonb
+        WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, orderId, jsonParam(updated)]
+    );
+    return updated;
+  });
 }
 
 // ---------------------------------------------------------------------------

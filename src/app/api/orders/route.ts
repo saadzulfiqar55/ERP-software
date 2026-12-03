@@ -1,7 +1,14 @@
 import { NextResponse } from "next/server";
 import { assertTenantMutationOrigin } from "@/lib/config";
 import { isoParam, readErrorResponse, requireRequestActor } from "@/core/auth/request-actor";
-import { readJournalPage } from "@/lib/db";
+import { readJournalPage, getReadyDatabase } from "@/lib/db";
+import { decryptTenantSecret } from "@/lib/platform-crypto";
+import { stampOrderFiscalResult } from "@/lib/postgres";
+import {
+  dispatchPRAInvoice,
+  resolveFiscalMode,
+  resolveLocalImsEndpoint,
+} from "@/lib/pra-client";
 import {
   assertActorPermission,
   resolveAuthenticatedTenantId,
@@ -112,10 +119,46 @@ export async function POST(request: Request) {
       sessionTenantId
     );
 
+    let finalOrder = result.order;
+    let praError: string | undefined;
+    const fiscalMode = resolveFiscalMode(db.praConfig);
+
+    // Dispatch to live PRA/FBR Cloud API AFTER the DB transaction commits so external HTTP
+    // latency never holds Postgres advisory locks and timeouts never lose a sale.
+    if (!replayed && fiscalMode === "CLOUD_API" && finalOrder.praSyncStatus !== "SYNCED") {
+      const decryptedToken = decryptTenantSecret(db.praConfig.apiToken);
+      const liveFiscal = await dispatchPRAInvoice(
+        result.praPayload,
+        db.praConfig,
+        decryptedToken
+      );
+      praError = liveFiscal.errorMessage;
+      try {
+        const sql = await getReadyDatabase();
+        const stamped = await stampOrderFiscalResult(sql, sessionTenantId, finalOrder.id, {
+          praInvoiceNumber: liveFiscal.praInvoiceNumber,
+          praQrPayload: liveFiscal.praQrPayload,
+          praSyncStatus: liveFiscal.praSyncStatus,
+          praResponseCode: liveFiscal.responseCode,
+        });
+        if (stamped) {
+          finalOrder = stamped;
+          db.orders = db.orders.map((o) => (o.id === stamped.id ? stamped : o));
+        }
+      } catch (stampErr) {
+        console.error("[orders] failed to stamp live PRA fiscal result:", stampErr);
+      }
+    }
+
     return NextResponse.json(
       {
-        order: result.order,
+        order: finalOrder,
         praPayload: result.praPayload,
+        fiscalMode,
+        ...(fiscalMode === "LOCAL_IMS"
+          ? { localImsUrl: resolveLocalImsEndpoint(db.praConfig) }
+          : {}),
+        ...(praError ? { praError } : {}),
         db: buildScopedStateResponse(db, actorRef),
       },
       { headers: idempotencyResponseHeaders(replayed) }
