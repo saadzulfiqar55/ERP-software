@@ -16,12 +16,31 @@ import {
   UserProfile,
 } from "@/lib/types";
 
+/** Computes YYYY-MM in Pakistan Standard Time (Asia/Karachi) for fiscal period matching. */
+function pktPeriodKey(isoDate: string): string {
+  const parsed = new Date(isoDate);
+  if (Number.isNaN(parsed.getTime())) return isoDate.slice(0, 7);
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Karachi",
+      year: "numeric",
+      month: "2-digit",
+    }).formatToParts(parsed);
+    const y = parts.find((p) => p.type === "year")?.value;
+    const m = parts.find((p) => p.type === "month")?.value;
+    if (y && m) return `${y}-${m}`;
+  } catch {
+    // Fallback to ISO prefix if Intl timezone data is unavailable
+  }
+  return isoDate.slice(0, 7);
+}
+
 export const AccountingService = {
   /**
-   * Enforces Tenant-Isolated Fiscal Period Locking
+   * Enforces Tenant-Isolated Fiscal Period Locking (Pakistan Standard Time month boundary).
    */
   assertFiscalPeriodOpen(txDb: DatabaseSchema, isoDate: string): void {
-    const periodKey = isoDate.slice(0, 7); // "YYYY-MM"
+    const periodKey = pktPeriodKey(isoDate); // "YYYY-MM" in Asia/Karachi
     const period = (txDb.fiscalPeriods || []).find(
       (fp) => fp.periodKey === periodKey
     );
@@ -231,6 +250,19 @@ export const AccountingService = {
     const originalCreditMinor =
       original.creditMinor !== undefined ? original.creditMinor : toMinorUnits(original.credit);
 
+    // P0-8: Mirror every original journal line (swap debitMinor <-> creditMinor) so multi-line
+    // sales/GRN vouchers reverse Revenue, GST Payable, COGS, Inventory, and Party balances cleanly
+    // instead of wrongly crediting/debiting Cash.
+    const mirroredJournalLines: DoubleEntryLine[] | undefined =
+      Array.isArray(original.journalLines) && original.journalLines.length > 0
+        ? original.journalLines.map((line) => ({
+            accountCode: line.accountCode,
+            accountName: line.accountName,
+            debitMinor: line.creditMinor,
+            creditMinor: line.debitMinor,
+          }))
+        : undefined;
+
     const reversal = this.postVoucher(
       txDb,
       {
@@ -240,6 +272,8 @@ export const AccountingService = {
         description: `REVERSAL of ${original.voucherNo}${reason ? ` (${reason})` : ""}: ${original.description}`,
         paymentMode: "REVERSAL_NOTE",
         customVoucherNo: revVoucherNo,
+        relatedOrderId: original.relatedOrderId,
+        customJournalLines: mirroredJournalLines,
       },
       actor
     );

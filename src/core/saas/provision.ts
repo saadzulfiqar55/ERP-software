@@ -70,14 +70,17 @@ export async function createWorkspace(
   const ownerEmail = String(input.ownerEmail || "").trim().toLowerCase().slice(0, 200);
   const ownerUsername = normalizeUsername(String(input.ownerUsername || "")) || normalizeUsername(ownerEmail.split("@")[0]);
   const password = String(input.password || "");
-  const planId = (["starter", "growth", "enterprise"].includes(String(input.planId))
+  // P0-9: Public self-signup is always provisioned on a starter monthly trial; only platform admins can pick higher plans or ACTIVE status.
+  const planId = (options.allowActiveStatus &&
+  ["starter", "growth", "enterprise"].includes(String(input.planId))
     ? input.planId
-    : "growth") as SubscriptionPlanId;
+    : "starter") as SubscriptionPlanId;
   const segment = (["RESTAURANT", "RETAIL", "HYBRID"].includes(String(input.segment))
     ? input.segment
     : "HYBRID") as "RESTAURANT" | "RETAIL" | "HYBRID";
   const status = options.allowActiveStatus && input.status === "ACTIVE" ? "ACTIVE" : "TRIALING";
-  const billingCycle = input.billingCycle === "ANNUAL" ? "ANNUAL" : "MONTHLY";
+  const billingCycle =
+    options.allowActiveStatus && input.billingCycle === "ANNUAL" ? "ANNUAL" : "MONTHLY";
 
   if (organizationName.length < 2) throw new WorkspaceInputError("Business name must be at least 2 characters.");
   if (slug.length < 2) throw new WorkspaceInputError("Workspace ID must be at least 2 characters (letters, numbers, hyphens).");

@@ -374,6 +374,12 @@ export interface Order {
   praResponseCode?: string;
   journalLines?: DoubleEntryLine[];
   cashierName: string;
+  /** Immutable void / refund metadata stamped when a Manager/Admin voids a sale. */
+  isVoided?: boolean;
+  voidedAt?: string;
+  voidedBy?: string;
+  voidReason?: string;
+  voidCreditNoteNumber?: string;
 }
 
 export type PartyType = "CUSTOMER" | "SUPPLIER" | "EXPENSE_HEAD";

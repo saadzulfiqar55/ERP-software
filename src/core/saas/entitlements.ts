@@ -114,9 +114,13 @@ export class SaaSEntitlementError extends Error {
 
 /**
  * Verifies the tenant subscription is allowed to perform write operations.
- * Suspended tenants are placed in a safe read-only lock (data is never deleted).
+ * Suspended, expired-trial, or past-period tenants are placed in a safe read-only lock
+ * (data is never deleted).
  */
-export function assertTenantWriteActive(tenant: TenantOrganization): void {
+export function assertTenantWriteActive(
+  tenant: TenantOrganization,
+  nowMs: number = Date.now()
+): void {
   if (tenant.status === "PAUSED" || tenant.status === "DELETED") {
     throw new SaaSEntitlementError(
       `Workspace "${tenant.name}" is not active. Contact StackLyra support.`,
@@ -130,6 +134,31 @@ export function assertTenantWriteActive(tenant: TenantOrganization): void {
       "SUBSCRIPTION_SUSPENDED",
       402
     );
+  }
+
+  const sub = tenant.subscription;
+  if (sub) {
+    const isTrial = tenant.status === "TRIALING" || sub.status === "TRIALING";
+    if (isTrial) {
+      const trialEndIso = sub.trialEndsAt || sub.currentPeriodEnd;
+      const trialEndMs = trialEndIso ? Date.parse(trialEndIso) : Number.NaN;
+      if (Number.isFinite(trialEndMs) && trialEndMs < nowMs) {
+        throw new SaaSEntitlementError(
+          `Trial Expired: Free trial for "${tenant.name}" ended on ${trialEndIso.slice(0, 10)}. Upgrade your StackLyra ERP plan to resume creating transactions.`,
+          "TRIAL_EXPIRED",
+          402
+        );
+      }
+    } else if (sub.currentPeriodEnd) {
+      const periodEndMs = Date.parse(sub.currentPeriodEnd);
+      if (Number.isFinite(periodEndMs) && periodEndMs < nowMs) {
+        throw new SaaSEntitlementError(
+          `Subscription Expired: Billing period for "${tenant.name}" ended on ${sub.currentPeriodEnd.slice(0, 10)}. Renew your plan to resume creating transactions.`,
+          "SUBSCRIPTION_EXPIRED",
+          402
+        );
+      }
+    }
   }
 }
 

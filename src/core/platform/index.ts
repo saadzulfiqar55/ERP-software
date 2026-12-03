@@ -174,6 +174,71 @@ export async function recordPlatformLoginFailure(adminId: string): Promise<{ loc
   return { locked: Boolean(until && until.getTime() > Date.now()) };
 }
 
+/**
+ * P1-11: Executes a platform admin credential or 2FA verification under a row-level FOR UPDATE
+ * lock so concurrent guesses cannot race past the lockout counter, and all row updates run
+ * on the same transaction connection (zero self-deadlock).
+ */
+export async function withPlatformAdminAuthLock<T>(
+  adminId: string,
+  fn: (
+    admin: PlatformAdmin,
+    ops: {
+      recordFailure: () => Promise<{ locked: boolean }>;
+      claimTotpStep: (step: number) => Promise<boolean>;
+      consumeRecoveryCode: (codeHash: string) => Promise<number | null>;
+    }
+  ) => Promise<T>
+): Promise<T | null> {
+  const sql = await getReadyDatabase();
+  return sql.begin(async (tx) => {
+    const rows = await runQuery(
+      tx,
+      `SELECT ${ADMIN_COLUMNS} FROM stacklyra_platform_admins WHERE id = $1 FOR UPDATE`,
+      [adminId]
+    );
+    if (!rows[0]) return null;
+    const admin = rowToAdmin(rows[0]);
+    const ops = {
+      recordFailure: async (): Promise<{ locked: boolean }> => {
+        const updated = await runQuery(
+          tx,
+          `UPDATE stacklyra_platform_admins SET
+             failed_attempts = CASE WHEN failed_attempts + 1 >= $2 THEN 0 ELSE failed_attempts + 1 END,
+             locked_until = CASE WHEN failed_attempts + 1 >= $2 THEN now() + ($3 || ' milliseconds')::interval ELSE locked_until END
+           WHERE id = $1
+           RETURNING locked_until`,
+          [adminId, PLATFORM_MAX_FAILED, String(PLATFORM_LOCKOUT_MS)]
+        );
+        const until = updated[0]?.locked_until ? new Date(updated[0].locked_until as string) : null;
+        return { locked: Boolean(until && until.getTime() > Date.now()) };
+      },
+      claimTotpStep: async (step: number): Promise<boolean> => {
+        const updated = await runQuery(
+          tx,
+          `UPDATE stacklyra_platform_admins
+             SET totp_last_step = $2::bigint
+           WHERE id = $1 AND (totp_last_step IS NULL OR totp_last_step < $2::bigint)
+           RETURNING id`,
+          [adminId, String(step)]
+        );
+        return updated.length > 0;
+      },
+      consumeRecoveryCode: async (codeHash: string): Promise<number | null> => {
+        if (!admin.recoveryCodes.includes(codeHash)) return null;
+        const remaining = admin.recoveryCodes.filter((h) => h !== codeHash);
+        await runQuery(
+          tx,
+          `UPDATE stacklyra_platform_admins SET recovery_codes = $2::jsonb WHERE id = $1`,
+          [adminId, jsonParam(remaining)]
+        );
+        return remaining.length;
+      },
+    };
+    return fn(admin, ops);
+  });
+}
+
 export async function updatePlatformAdmin(
   adminId: string,
   fields: Partial<{

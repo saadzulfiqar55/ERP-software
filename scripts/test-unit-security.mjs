@@ -46,6 +46,7 @@ const { assertTenantWriteActive, buildTenantSubscription, hasTenantFeature } = a
 const { buildScopedStateResponse } = await import("@/core/auth/state-scoper");
 const { getCorsHeaders } = await import("@/lib/config");
 const { mapDataLayerError } = await import("@/core/db");
+const { isAllowedOutboxEntry } = await import("@/lib/crash-safe-store");
 const {
   extractIdempotencyKey,
   computeRequestFingerprint,
@@ -511,6 +512,172 @@ check("Money", "formatMinorMoney preserves USD cents ($1.99)", formatMinorMoney(
     admin
   );
   check("PRA/FBR", "SIMULATED mode ignores forged localPraResult", simSale.order.praSyncStatus === "SIMULATED");
+}
+
+// ─── 8. Audit v0.9.0 P0 & Financial Safety Regression Tests ───
+{
+  // P0-8: Multi-line voucher reversal mirrors original GL lines (does not hit 1010-CASH-BANK)
+  const { db, admin, manager, cashier } = makeFixtureDb();
+  db.parties[0].creditLimit = 50000;
+  const creditSale = POSService.completeSaleTransaction(
+    db,
+    {
+      orderType: "TAKEAWAY",
+      paymentMethod: "KHATA_CREDIT",
+      khataAccountId: "party-cust-1",
+      items: [{ cartItemId: "c-oil", productId: "prod-oil", variantId: "var-1l", quantity: 2 }],
+    },
+    admin
+  );
+  const origLedger = db.ledger.find((l) => l.relatedOrderId === creditSale.order.id);
+  const rev = AccountingService.reverseEntry(db, origLedger.id, admin, "Audit test reversal");
+  const revCodes = new Set((rev.journalLines || []).map((l) => l.accountCode));
+  const revDebits = (rev.journalLines || []).reduce((s, l) => s + l.debitMinor, 0);
+  const revCredits = (rev.journalLines || []).reduce((s, l) => s + l.creditMinor, 0);
+  check(
+    "Audit-P0",
+    "P0-8: Multi-line Khata reversal mirrors Revenue, GST, COGS & Inventory (not Cash)",
+    revDebits === revCredits &&
+      revCodes.has("4010-SALES-REVENUE") &&
+      revCodes.has("2210-PRA-GST-PAYABLE") &&
+      revCodes.has("5010-COGS") &&
+      revCodes.has("1300-INVENTORY") &&
+      !revCodes.has("1010-CASH-BANK") &&
+      db.parties[0].currentBalanceMinor === 0
+  );
+
+  // P0-3: POS Void / Refund (RBAC, stock restore, shift adjust, Credit Note Type 3, no double void)
+  const { db: dbVoid, admin: vAdmin, manager: vMgr, cashier: vCash } = makeFixtureDb();
+  const retailCashSale = POSService.completeSaleTransaction(
+    dbVoid,
+    {
+      orderType: "TAKEAWAY",
+      paymentMethod: "CASH",
+      cashPaid: 1500,
+      items: [{ cartItemId: "c-v1", productId: "prod-oil", variantId: "var-1l", quantity: 2 }],
+    },
+    vCash
+  );
+  const stockAfterSale = dbVoid.products[0].stockQty;
+  let nonAdminVoidBlocked = false;
+  try {
+    POSService.voidSaleTransaction(dbVoid, retailCashSale.order, "Mistake", vCash);
+  } catch (e) {
+    nonAdminVoidBlocked = String(e.message).includes("Access Denied");
+  }
+  try {
+    POSService.voidSaleTransaction(dbVoid, retailCashSale.order, "Mistake", vMgr);
+    nonAdminVoidBlocked = false;
+  } catch (e) {
+    nonAdminVoidBlocked = nonAdminVoidBlocked && String(e.message).includes("Access Denied");
+  }
+  const voidRes = POSService.voidSaleTransaction(dbVoid, retailCashSale.order, "Wrong qty", vAdmin);
+  let doubleVoidBlocked = false;
+  try {
+    POSService.voidSaleTransaction(dbVoid, voidRes.voidedOrder, "Again", vAdmin);
+  } catch (e) {
+    doubleVoidBlocked = String(e.message).includes("already voided");
+  }
+  check(
+    "Audit-P0",
+    "P0-3: Void enforces pos:sale:void (ADMIN only), restores stock, adjusts shift, emits InvoiceType 3 & blocks double void",
+    nonAdminVoidBlocked &&
+      doubleVoidBlocked &&
+      stockAfterSale === 8 &&
+      dbVoid.products[0].stockQty === 10 &&
+      dbVoid.products[0].variants[0].stockQty === 10 &&
+      dbVoid.cashierShifts[0].cashSalesMinor === 0 &&
+      voidRes.voidedOrder.isVoided === true &&
+      voidRes.creditNotePraPayload.InvoiceType === 3 &&
+      voidRes.creditNotePraPayload.RefUSIN === retailCashSale.order.usin
+  );
+
+  // P0-9: Trial & billing period expiry enforced on writes
+  let trialExpCode = "";
+  try {
+    assertTenantWriteActive({
+      ...db.tenant,
+      status: "TRIALING",
+      subscription: {
+        ...db.tenant.subscription,
+        status: "TRIALING",
+        trialEndsAt: "2020-01-01T00:00:00.000Z",
+      },
+    });
+  } catch (e) {
+    trialExpCode = e.code || "";
+  }
+  let periodExpCode = "";
+  try {
+    assertTenantWriteActive({
+      ...db.tenant,
+      status: "ACTIVE",
+      subscription: {
+        ...db.tenant.subscription,
+        status: "ACTIVE",
+        currentPeriodEnd: "2020-01-01T00:00:00.000Z",
+      },
+    });
+  } catch (e) {
+    periodExpCode = e.code || "";
+  }
+  check(
+    "Audit-P0",
+    "P0-9: Expired TRIALING and expired ACTIVE periods are blocked on writes (402)",
+    trialExpCode === "TRIAL_EXPIRED" && periodExpCode === "SUBSCRIPTION_EXPIRED"
+  );
+
+  // P0-5: Offline outbox endpoint allowlist blocks privilege-escalation routes
+  check(
+    "Audit-P0",
+    "P0-5: Outbox allowlist permits POS/invoices/state & blocks /api/users and /api/platform",
+    isAllowedOutboxEntry({ url: "/api/orders", method: "POST" }) &&
+      isAllowedOutboxEntry({ url: "/api/invoices", method: "POST" }) &&
+      isAllowedOutboxEntry({ url: "/api/state", method: "PUT" }) &&
+      !isAllowedOutboxEntry({ url: "/api/users", method: "POST" }) &&
+      !isAllowedOutboxEntry({ url: "/api/platform/tenants", method: "POST" })
+  );
+
+  // P1-16: Retail item sold for cash snapshots retailTaxRate (18%), not restaurant cashTaxRate (16%)
+  check(
+    "Audit-P1",
+    "P1-16: Retail item snapshots retailTaxRate (18%) in POS order & PRA payload",
+    retailCashSale.order.items[0].taxRateSnapshot === 18 &&
+      retailCashSale.praPayload.Items[0].TaxRate === 18
+  );
+
+  // P1-17: Fiscal period uses Asia/Karachi month (2026-12-31T20:00Z == 2027-01-01 01:00 PKT)
+  const { db: dbPkt } = makeFixtureDb();
+  dbPkt.fiscalPeriods = [
+    { tenantId: dbPkt.tenant.id, periodKey: "2026-12", label: "Dec 2026", isLocked: true },
+  ];
+  let pktOpenOk = true;
+  try {
+    AccountingService.assertFiscalPeriodOpen(dbPkt, "2026-12-31T20:00:00.000Z");
+  } catch {
+    pktOpenOk = false;
+  }
+  check("Audit-P1", "P1-17: Fiscal period boundary uses Pakistan time (Asia/Karachi)", pktOpenOk);
+
+  // P1-18: creditLimit === 0 blocks Khata credit instead of granting unlimited credit
+  const { db: dbZero, admin: zAdmin } = makeFixtureDb();
+  dbZero.parties[0].creditLimit = 0;
+  let zeroLimitBlocked = false;
+  try {
+    POSService.completeSaleTransaction(
+      dbZero,
+      {
+        orderType: "TAKEAWAY",
+        paymentMethod: "KHATA_CREDIT",
+        khataAccountId: "party-cust-1",
+        items: [{ cartItemId: "c-z1", productId: "prod-oil", variantId: "var-1l", quantity: 1 }],
+      },
+      zAdmin
+    );
+  } catch (e) {
+    zeroLimitBlocked = String(e.message).includes("credit limit is PKR 0");
+  }
+  check("Audit-P1", "P1-18: creditLimit === 0 disables Khata credit (not unlimited)", zeroLimitBlocked);
 }
 
 console.log(`\n=== ${passed} passed, ${failed} failed (total ${passed + failed}) ===`);

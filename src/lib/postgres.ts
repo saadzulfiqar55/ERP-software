@@ -553,7 +553,7 @@ const SCHEMA_DDL = [
      credit_minor = COALESCE((payload->>'creditMinor')::numeric, round(COALESCE((payload->>'credit')::numeric, 0) * 100))::bigint,
      voucher_no = COALESCE(payload->>'voucherNo', '')
    WHERE debit_minor IS NULL`,
-  // ---- v10: append-only protection on fiscalized POS orders with tamper-proof PRA stamp ----
+  // ---- v11: append-only protection on POS orders with tamper-proof PRA & void stamps ------
   `CREATE OR REPLACE FUNCTION stacklyra_orders_append_only() RETURNS trigger AS $fn$
    BEGIN
      IF TG_OP = 'DELETE' AND current_setting('stacklyra.erase_tenant', true) = OLD.tenant_id THEN
@@ -579,6 +579,23 @@ const SCHEMA_DDL = [
      THEN
        RETURN NEW;
      END IF;
+     -- Allow one-way void stamp ONLY when order is not already voided, and ONLY void metadata changes.
+     IF TG_OP = 'UPDATE'
+        AND current_setting('stacklyra.order_void', true) = OLD.id
+        AND COALESCE((OLD.payload->>'isVoided')::boolean, false) = false
+        AND COALESCE((NEW.payload->>'isVoided')::boolean, false) = true
+        AND NEW.id = OLD.id
+        AND NEW.tenant_id = OLD.tenant_id
+        AND NEW.created_at IS NOT DISTINCT FROM OLD.created_at
+        AND NEW.invoice_number IS NOT DISTINCT FROM OLD.invoice_number
+        AND NEW.grand_total_minor IS NOT DISTINCT FROM OLD.grand_total_minor
+        AND NEW.tax_minor IS NOT DISTINCT FROM OLD.tax_minor
+        AND NEW.payment_method IS NOT DISTINCT FROM OLD.payment_method
+        AND (OLD.payload - 'isVoided' - 'voidedAt' - 'voidedBy' - 'voidReason' - 'voidCreditNoteNumber')
+          = (NEW.payload - 'isVoided' - 'voidedAt' - 'voidedBy' - 'voidReason' - 'voidCreditNoteNumber')
+     THEN
+       RETURN NEW;
+     END IF;
      RAISE EXCEPTION 'Fiscalized POS orders are append-only (attempted %).', TG_OP
        USING ERRCODE = 'SL001';
    END
@@ -598,7 +615,7 @@ const SCHEMA_DDL = [
  * Bump when SCHEMA_DDL changes. A cold start only reads this number (one query); the DDL,
  * one-time repairs and back-fills run once per version, not on every server instance.
  */
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 11;
 
 async function readSchemaVersion(q: Queryable): Promise<number> {
   try {
@@ -1482,7 +1499,9 @@ export async function getTenantSummary(
               COALESCE(sum(grand_total_minor) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('month', now() AT TIME ZONE $2)), 0)::bigint AS month_rev,
               count(*) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('quarter', now() AT TIME ZONE $2))::bigint AS quarter_n,
               COALESCE(sum(grand_total_minor) FILTER (WHERE created_at <> '' AND (created_at::timestamptz AT TIME ZONE $2) >= date_trunc('quarter', now() AT TIME ZONE $2)), 0)::bigint AS quarter_rev
-         FROM stacklyra_orders WHERE tenant_id = $1`,
+         FROM stacklyra_orders
+        WHERE tenant_id = $1
+          AND COALESCE((payload->>'isVoided')::boolean, false) = false`,
       [tenantId, opts.timeZone]
     ),
     run(
@@ -1491,6 +1510,7 @@ export async function getTenantSummary(
               COALESCE(sum(grand_total_minor), 0)::bigint AS revenue
          FROM stacklyra_orders
         WHERE tenant_id = $1
+          AND COALESCE((payload->>'isVoided')::boolean, false) = false
           AND created_at <> ''
           AND extract(year FROM (created_at::timestamptz AT TIME ZONE $2))::int = $3
         GROUP BY 1`,
@@ -1580,6 +1600,46 @@ export async function stampOrderFiscalResult(
       praQrPayload: patch.praQrPayload,
       praSyncStatus: patch.praSyncStatus,
       ...(patch.praResponseCode !== undefined ? { praResponseCode: patch.praResponseCode } : {}),
+    };
+    await run(
+      tx,
+      `UPDATE stacklyra_orders
+          SET payload = $3::jsonb
+        WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, orderId, jsonParam(updated)]
+    );
+    return updated;
+  });
+}
+
+/**
+ * One-way tamper-proof void stamp on a POS order (P0-3).
+ * Enforced by `stacklyra_orders_append_only` so financial amounts/items stay immutable
+ * and an already-voided order cannot be voided twice.
+ */
+export async function stampOrderVoided(
+  sql: Sql,
+  tenantId: string,
+  orderId: string,
+  meta: {
+    voidedAt: string;
+    voidedBy: string;
+    voidReason: string;
+    voidCreditNoteNumber: string;
+  }
+): Promise<Order | null> {
+  return sql.begin(async (tx) => {
+    await run(tx, `SELECT set_config('stacklyra.order_void', $1, true)`, [orderId]);
+    const existing = await readOrderById(tx, tenantId, orderId);
+    if (!existing) return null;
+    if (existing.isVoided) return existing;
+    const updated: Order = {
+      ...existing,
+      isVoided: true,
+      voidedAt: meta.voidedAt,
+      voidedBy: meta.voidedBy,
+      voidReason: meta.voidReason,
+      voidCreditNoteNumber: meta.voidCreditNoteNumber,
     };
     await run(
       tx,

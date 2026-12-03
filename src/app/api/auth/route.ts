@@ -393,34 +393,36 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 401 });
     }
 
-    const { tenant: targetTenant, user: targetUser, db } = match;
+    const { tenant: targetTenant, user: matchedUser, db } = match;
 
-    // Per-profile lockout, persisted with the user so it holds across server instances
-    // and cannot be bypassed by rotating IPs or spoofing X-Forwarded-For.
-    const lockedUntilMs = targetUser.lockedUntil
-      ? Date.parse(targetUser.lockedUntil)
-      : 0;
-    if (lockedUntilMs && lockedUntilMs > Date.now()) {
-      const minutesLeft = Math.max(
-        1,
-        Math.ceil((lockedUntilMs - Date.now()) / 60_000)
-      );
-      return NextResponse.json(
-        {
-          error: `This profile is locked after too many failed attempts. Try again in ${minutesLeft} minute(s) or ask an admin to reset it.`,
-        },
-        { status: 429 }
-      );
-    }
+    // P0-6: Check lockout, verify credentials, and record any failure ATOMICALLY inside a
+    // single tenant-locked transaction so parallel brute-force bursts cannot race past the
+    // 5-attempt lockout threshold.
+    const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
+    const { result: authCheck } = await withTransaction(
+      (txDb) => {
+        const fresh = txDb.users.find((u) => u.id === matchedUser.id);
+        if (!fresh) {
+          return { outcome: "NOT_FOUND" as const };
+        }
+        const lockedUntilMs = fresh.lockedUntil ? Date.parse(fresh.lockedUntil) : 0;
+        if (lockedUntilMs && lockedUntilMs > Date.now()) {
+          const minutesLeft = Math.max(1, Math.ceil((lockedUntilMs - Date.now()) / 60_000));
+          return { outcome: "LOCKED" as const, minutesLeft };
+        }
 
-    // Counts a failed attempt against the profile. Runs under the tenant lock and reads the
-    // current counter from the database, so concurrent guesses cannot undercount.
-    const registerProfileFailure = async () => {
-      recordFailedAttempt(rateKey);
-      await withTransaction(
-        (txDb) => {
-          const fresh = txDb.users.find((u) => u.id === targetUser.id);
-          if (!fresh) return;
+        const envOverrideMatches =
+          Boolean(envAdminPassword) &&
+          txDb.tenant.id === DEFAULT_TENANT_ID &&
+          fresh.id === "user-admin-1" &&
+          !fresh.passwordUpdatedInDb &&
+          timingSafeEqualStrings(providedPassword, envAdminPassword!);
+        const passwordMatches = fresh.passwordHash
+          ? verifyPassword(providedPassword, fresh.passwordHash)
+          : Boolean(fresh.pinHash || fresh.pin) &&
+            verifyPin(providedPassword.trim(), fresh);
+
+        if (!envOverrideMatches && !passwordMatches) {
           const attempts = (fresh.failedLoginAttempts || 0) + 1;
           const shouldLock = attempts >= MAX_PROFILE_FAILED_ATTEMPTS;
           txDb.users = txDb.users.map((u) =>
@@ -436,7 +438,7 @@ export async function POST(request: Request) {
           );
           if (shouldLock) {
             const lockLog: SessionAuditLog = {
-              id: `audit-${Date.now()}`,
+              id: `audit-${crypto.randomUUID()}`,
               tenantId: txDb.tenant.id,
               timestamp: new Date().toISOString(),
               event: "LOGIN_LOCKOUT",
@@ -447,30 +449,38 @@ export async function POST(request: Request) {
             };
             txDb.sessionAuditLogs = [lockLog, ...txDb.sessionAuditLogs.slice(0, 29)];
           }
+          return { outcome: "INVALID" as const, shouldLock };
+        }
+
+        if (fresh.failedLoginAttempts || fresh.lockedUntil) {
+          txDb.users = txDb.users.map((u) =>
+            u.id === fresh.id
+              ? { ...u, failedLoginAttempts: 0, lockedUntil: undefined }
+              : u
+          );
+        }
+        return { outcome: "OK" as const, user: fresh };
+      },
+      undefined,
+      db.tenant.id,
+      { readBack: false }
+    );
+
+    if (authCheck.outcome === "LOCKED") {
+      return NextResponse.json(
+        {
+          error: `This profile is locked after too many failed attempts. Try again in ${authCheck.minutesLeft} minute(s) or ask an admin to reset it.`,
         },
-        undefined,
-        db.tenant.id,
-        { readBack: false }
+        { status: 429 }
       );
-    };
+    }
 
-    const envAdminPassword = process.env.ADMIN_PASSWORD?.trim();
-    const envOverrideMatches =
-      Boolean(envAdminPassword) &&
-      targetTenant.id === DEFAULT_TENANT_ID &&
-      targetUser.id === "user-admin-1" &&
-      !targetUser.passwordUpdatedInDb &&
-      timingSafeEqualStrings(providedPassword, envAdminPassword!);
-    const passwordMatches = targetUser.passwordHash
-      ? verifyPassword(providedPassword, targetUser.passwordHash)
-      : // Staff added before passwords existed: their 4-digit PIN works as the password until
-        // the owner gives them one.
-        Boolean(targetUser.pinHash || targetUser.pin) && verifyPin(providedPassword.trim(), targetUser);
-
-    if (!envOverrideMatches && !passwordMatches) {
-      await registerProfileFailure();
+    if (authCheck.outcome !== "OK") {
+      recordFailedAttempt(rateKey);
       return NextResponse.json({ error: GENERIC_ERROR }, { status: 401 });
     }
+
+    const targetUser = authCheck.user;
 
     // Only after the password is right do we say the workspace is switched off.
     if (targetTenant.status === "PAUSED") {

@@ -11,6 +11,7 @@ import type { CartItem, OrderType, PaymentMethod } from "./types";
 
 export const WORKSPACE_CACHE_KEY = "stacklyra_workspace_cache_v1";
 export const SYNC_QUEUE_KEY = "stacklyra_sync_queue_v1";
+export const FAILED_SYNC_QUEUE_KEY = "stacklyra_failed_sync_v1";
 export const POS_DRAFT_KEY = "stacklyra_pos_draft_v1";
 export const INVOICE_DRAFT_KEY = "stacklyra_invoice_draft_v1";
 
@@ -28,11 +29,36 @@ export function getTenantScopedKey(baseKey: string, tenantId?: string | null): s
 export interface QueuedMutation {
   id: string;
   tenantId?: string;
+  /** P0-5: Original operator who created this queued mutation (never replayed as a different user). */
+  userId?: string;
+  userName?: string;
   url: string;
   method: "POST" | "PUT";
   payload: Record<string, unknown>;
   createdAt: string;
   label?: string;
+}
+
+export interface FailedQueuedMutation extends QueuedMutation {
+  failedAt: string;
+  error: string;
+  httpStatus?: number;
+}
+
+/**
+ * P0-5: Strict endpoint + HTTP method allowlist for offline outbox replays.
+ * Prevents tampered browser storage from ever invoking sensitive routes like /api/users or /api/platform/*.
+ */
+export function isAllowedOutboxEntry(item: Pick<QueuedMutation, "url" | "method">): boolean {
+  if (!item || typeof item.url !== "string" || typeof item.method !== "string") {
+    return false;
+  }
+  const key = `${item.method.toUpperCase()} ${item.url.trim()}`;
+  return (
+    key === "POST /api/orders" ||
+    key === "POST /api/invoices" ||
+    key === "PUT /api/state"
+  );
 }
 
 export interface PosDraftSnapshot {
@@ -214,4 +240,25 @@ export async function readDurableOutboxAsync(
   const scopedKey = getTenantScopedKey(SYNC_QUEUE_KEY, tid);
   const lsItems = readSyncJson<QueuedMutation[]>(scopedKey);
   return Array.isArray(lsItems) ? lsItems : [];
+}
+
+/** P0-4: Durable failed-sync review list so server-rejected offline sales are never silently dropped. */
+export function writeFailedSyncQueue(
+  items: FailedQueuedMutation[],
+  tenantId?: string | null
+): void {
+  const tid = typeof tenantId === "string" ? tenantId.trim() : "";
+  if (!tid) return;
+  writeDurableSnapshot(getTenantScopedKey(FAILED_SYNC_QUEUE_KEY, tid), items);
+}
+
+export async function readFailedSyncQueueAsync(
+  tenantId?: string | null
+): Promise<FailedQueuedMutation[]> {
+  const tid = typeof tenantId === "string" ? tenantId.trim() : "";
+  if (!tid) return [];
+  const items = await readDurableSnapshotAsync<FailedQueuedMutation[]>(
+    getTenantScopedKey(FAILED_SYNC_QUEUE_KEY, tid)
+  );
+  return Array.isArray(items) ? items : [];
 }

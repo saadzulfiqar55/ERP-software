@@ -119,7 +119,11 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
       ? "Federal Board of Revenue (FBR POS)"
       : "Punjab Revenue Authority (e-IMS)";
   const verifyFooter =
-    authority === "FBR_PAKISTAN"
+    order.praSyncStatus === "SIMULATED"
+      ? "SANDBOX PREVIEW — NOT FISCALIZED WITH PRA/FBR"
+      : order.praSyncStatus !== "SYNCED"
+      ? "PENDING FISCAL SYNC — OFFICIAL NUMBER NOT YET ISSUED"
+      : authority === "FBR_PAKISTAN"
       ? "Verify via FBR TaxAsaan App or SMS 9966"
       : "Verify via PRA Sahulat App or e.pra.punjab.gov.pk";
 
@@ -287,15 +291,23 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
 
               <div className="pt-3 text-center space-y-1.5">
                 <div className="text-[11px] font-bold uppercase">
-                  {authorityTitle}
+                  {order.praSyncStatus === "SIMULATED"
+                    ? `${authorityTitle} · SANDBOX PREVIEW`
+                    : authorityTitle}
                 </div>
+                {order.isVoided && (
+                  <div className="border-2 border-md-error text-md-error py-1 px-2 font-bold text-[11px] rounded uppercase">
+                    VOIDED / REFUNDED{order.voidCreditNoteNumber ? ` (${order.voidCreditNoteNumber})` : ""}
+                  </div>
+                )}
                 <div className="bg-md-primary-container text-md-on-primary-container py-1 px-2 font-bold text-[11px] rounded">
-                  {authorityShort} INV #: {order.praInvoiceNumber}
+                  {order.praSyncStatus === "SIMULATED" ? "PREVIEW REF #: " : `${authorityShort} INV #: `}
+                  {order.praInvoiceNumber}
                 </div>
                 <div className="py-1.5">
                   <PRAQrMatrix value={order.praQrPayload} />
                 </div>
-                <div className="text-[10px]">{verifyFooter}</div>
+                <div className="text-[10px] font-medium">{verifyFooter}</div>
               </div>
             </div>
           )}

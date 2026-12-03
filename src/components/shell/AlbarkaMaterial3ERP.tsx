@@ -138,16 +138,20 @@ import { ERP_VERSION_TAG } from "@/lib/version";
 import {
   clearDurableSnapshot,
   clearTenantCrashStore,
+  FailedQueuedMutation,
   getTenantScopedKey,
+  isAllowedOutboxEntry,
   POS_DRAFT_KEY,
   PosDraftSnapshot,
   QueuedMutation,
   readDurableOutboxAsync,
   readDurableSnapshotAsync,
+  readFailedSyncQueueAsync,
   readSyncJson,
   WORKSPACE_CACHE_KEY,
   writeDurableOutbox,
   writeDurableSnapshot,
+  writeFailedSyncQueue,
 } from "@/lib/crash-safe-store";
 
 const DashboardView = dynamic(
@@ -322,6 +326,8 @@ export function AlbarkaMaterial3ERP({
     Array<{ label: string; ok: boolean; detail: string }> | null
   >(null);
   const [retryingPraOrderId, setRetryingPraOrderId] = useState<string | null>(null);
+  const [voidingOrderId, setVoidingOrderId] = useState<string | null>(null);
+  const [failedSyncQueue, setFailedSyncQueue] = useState<FailedQueuedMutation[]>([]);
 
   // Standalone Sales Tax Calculator & Shift Float state
   const [openingFloatInput, setOpeningFloatInput] = useState<string>("0");
@@ -412,8 +418,12 @@ export function AlbarkaMaterial3ERP({
   const activeTenantId = currentUser?.tenantId || tenant?.id || "";
   const activeTenantIdRef = useRef<string>(activeTenantId);
   activeTenantIdRef.current = activeTenantId;
+  const currentUserIdRef = useRef<string>(currentUser?.id || "");
+  currentUserIdRef.current = currentUser?.id || "";
   const syncQueueRef = useRef<QueuedMutation[]>(syncQueue);
   syncQueueRef.current = syncQueue;
+  const failedSyncQueueRef = useRef<FailedQueuedMutation[]>(failedSyncQueue);
+  failedSyncQueueRef.current = failedSyncQueue;
   const syncingQueueRef = useRef<boolean>(syncingQueue);
   syncingQueueRef.current = syncingQueue;
 
@@ -451,6 +461,15 @@ export function AlbarkaMaterial3ERP({
     const tid = explicitTenantId || activeTenantIdRef.current;
     if (tid) {
       writeDurableOutbox(next, tid);
+    }
+  }
+
+  function persistFailedSyncQueue(next: FailedQueuedMutation[], explicitTenantId?: string) {
+    failedSyncQueueRef.current = next;
+    setFailedSyncQueue(next);
+    const tid = explicitTenantId || activeTenantIdRef.current;
+    if (tid) {
+      writeFailedSyncQueue(next, tid);
     }
   }
 
@@ -502,19 +521,47 @@ export function AlbarkaMaterial3ERP({
 
   async function flushSyncQueue(overrideQueue?: QueuedMutation[]) {
     const queueToRun = overrideQueue ?? syncQueueRef.current;
-    if (queueToRun.length === 0 || syncingQueueRef.current) return;
+    const activeUserId = currentUserIdRef.current;
+    if (queueToRun.length === 0 || syncingQueueRef.current || !activeUserId) return;
     if (typeof navigator !== "undefined" && !navigator.onLine) return;
 
     syncingQueueRef.current = true;
     setSyncingQueue(true);
     const remaining: QueuedMutation[] = [];
+    const newlyFailed: FailedQueuedMutation[] = [];
     let syncedCount = 0;
-    let rejectedCount = 0;
+    let skippedOtherUserCount = 0;
     let lastRejectionMsg = "";
     let authExpired = false;
 
     for (let i = 0; i < queueToRun.length; i++) {
       const item = queueToRun[i];
+
+      // P0-5: Enforce strict endpoint/method allowlist so tampered browser storage cannot hit /api/users etc.
+      if (!isAllowedOutboxEntry(item)) {
+        newlyFailed.push({
+          ...item,
+          failedAt: new Date().toISOString(),
+          error: `Blocked disallowed offline endpoint (${item.method} ${item.url}).`,
+        });
+        continue;
+      }
+
+      // P0-5: Never replay an offline mutation under a different signed-in user's session.
+      if (!item.userId) {
+        newlyFailed.push({
+          ...item,
+          failedAt: new Date().toISOString(),
+          error: "Missing original operator ID. Verify before re-entering.",
+        });
+        continue;
+      }
+      if (item.userId !== activeUserId) {
+        skippedOtherUserCount++;
+        remaining.push(item);
+        continue;
+      }
+
       try {
         const res = await fetch(item.url, {
           method: item.method,
@@ -535,11 +582,17 @@ export function AlbarkaMaterial3ERP({
           break;
         }
         if (!res.ok) {
+          // P0-4: Never silently drop rejected offline sales — move to durable Failed Sync review queue.
           const errData = await res.json().catch(() => ({}));
-          rejectedCount++;
           lastRejectionMsg =
             (errData as { error?: string }).error ||
             `${item.label || "Offline change"} was rejected (HTTP ${res.status}).`;
+          newlyFailed.push({
+            ...item,
+            failedAt: new Date().toISOString(),
+            error: lastRejectionMsg,
+            httpStatus: res.status,
+          });
           continue;
         }
         syncedCount++;
@@ -549,14 +602,22 @@ export function AlbarkaMaterial3ERP({
       }
     }
 
-    persistSyncQueue(remaining);
+    // Merge any new entries added while flush was in-flight (P1-13)
+    const processedIds = new Set(queueToRun.map((q) => q.id));
+    const addedDuringFlush = syncQueueRef.current.filter((q) => !processedIds.has(q.id));
+    persistSyncQueue([...remaining, ...addedDuringFlush]);
+
+    if (newlyFailed.length > 0) {
+      persistFailedSyncQueue([...newlyFailed, ...failedSyncQueueRef.current]);
+    }
+
     syncingQueueRef.current = false;
     setSyncingQueue(false);
     if (authExpired) {
       notifySaved("Session expired — sign in again to sync pending offline changes.");
-    } else if (rejectedCount > 0) {
+    } else if (newlyFailed.length > 0) {
       notifySaved(
-        `${rejectedCount} offline change(s) rejected: ${lastRejectionMsg}${
+        `${newlyFailed.length} offline change(s) need review: ${lastRejectionMsg}${
           syncedCount > 0 ? ` (${syncedCount} synced)` : ""
         }`
       );
@@ -564,6 +625,10 @@ export function AlbarkaMaterial3ERP({
     } else if (syncedCount > 0 && remaining.length === 0) {
       notifySaved(`Synced ${syncedCount} offline change(s) to cloud.`);
       void fetchScopedState();
+    } else if (skippedOtherUserCount > 0 && syncedCount === 0) {
+      notifySaved(
+        `${skippedOtherUserCount} queued offline item(s) belong to another staff user and remain paused.`
+      );
     }
   }
 
@@ -574,12 +639,15 @@ export function AlbarkaMaterial3ERP({
     if (typeof navigator !== "undefined" && !navigator.onLine) {
       const entry: QueuedMutation = {
         id: idemKey,
+        tenantId: activeTenantIdRef.current || undefined,
+        userId: currentUserIdRef.current || undefined,
+        userName: currentUser?.name,
         url: "/api/state",
         method: "PUT",
         payload,
         createdAt: new Date().toISOString(),
       };
-      persistSyncQueue([...syncQueue, entry]);
+      persistSyncQueue([...syncQueueRef.current, entry]);
       return { ok: true, queued: true };
     }
 
@@ -620,6 +688,9 @@ export function AlbarkaMaterial3ERP({
       }
       const entry: QueuedMutation = {
         id: idemKey,
+        tenantId: activeTenantIdRef.current || undefined,
+        userId: currentUserIdRef.current || undefined,
+        userName: currentUser?.name,
         url: "/api/state",
         method: "PUT",
         payload,
@@ -774,9 +845,14 @@ export function AlbarkaMaterial3ERP({
     }
 
     const durableOutbox = await readDurableOutboxAsync(tid);
+    const durableFailed = await readFailedSyncQueueAsync(tid);
     setSyncQueue(durableOutbox);
+    syncQueueRef.current = durableOutbox;
+    setFailedSyncQueue(durableFailed);
+    failedSyncQueueRef.current = durableFailed;
     if (
       durableOutbox.length > 0 &&
+      currentUserIdRef.current &&
       (typeof navigator === "undefined" || navigator.onLine)
     ) {
       void flushSyncQueue(durableOutbox);
@@ -1213,10 +1289,14 @@ export function AlbarkaMaterial3ERP({
         ? parties.find((p) => p.id === selectedKhataId)
         : undefined;
 
+    // P0-2: Single canonical idempotency key shared across live request header, body, and outbox entry
+    // so a lost HTTP response followed by outbox replay NEVER creates a duplicate POS sale.
+    const saleIdemKey = `pos-sale-${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 8)}`;
+
     const payload = {
-      idempotencyKey: `pos-sale-${Date.now()}-${Math.random()
-        .toString(36)
-        .slice(2, 8)}`,
+      idempotencyKey: saleIdemKey,
       orderType,
       tableNumber: orderType === "DINE_IN" ? tableNumber : undefined,
       waiterName: orderType === "DINE_IN" ? waiterName : undefined,
@@ -1241,22 +1321,24 @@ export function AlbarkaMaterial3ERP({
     };
 
     // Write-ahead outbox record BEFORE network dispatch so crashes/power-loss mid-checkout never lose the sale
-    const outboxId = `q-ord-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const outboxId = saleIdemKey;
     const outboxEntry: QueuedMutation = {
       id: outboxId,
+      tenantId: activeTenantIdRef.current || undefined,
+      userId: currentUser?.id,
+      userName: currentUser?.name,
       url: "/api/orders",
       method: "POST",
       payload,
       createdAt: new Date().toISOString(),
       label: `POS Checkout (PKR ${grandTotal.toLocaleString()})`,
     };
-    const queueWithSale = [...syncQueue, outboxEntry];
-    persistSyncQueue(queueWithSale);
+    persistSyncQueue([...syncQueueRef.current, outboxEntry]);
 
     const completeOfflineSale = () => {
       const localOrder: Order = {
         id: `ord-offline-${Date.now()}`,
-        idempotencyKey: payload.idempotencyKey,
+        idempotencyKey: saleIdemKey,
         invoiceNumber: `OFF-${Date.now().toString().slice(-6)}`,
         usin: `OFF-${Date.now().toString().slice(-6)}`,
         praInvoiceNumber: "OFFLINE-PENDING-PRA",
@@ -1298,12 +1380,15 @@ export function AlbarkaMaterial3ERP({
       }
       const res = await fetch("/api/orders", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": saleIdemKey,
+        },
         body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (res.ok) {
-        persistSyncQueue(queueWithSale.filter((q) => q.id !== outboxId));
+        persistSyncQueue(syncQueueRef.current.filter((q) => q.id !== outboxId));
         setOrders(data.db.orders);
         setProducts(data.db.products);
         setParties(data.db.parties);
@@ -1319,7 +1404,7 @@ export function AlbarkaMaterial3ERP({
         clearDurableSnapshot(scopedPosDraftKey);
       } else {
         // Explicit server/domain rejection (stock, locked fiscal period, auth): remove stale outbox entry
-        persistSyncQueue(queueWithSale.filter((q) => q.id !== outboxId));
+        persistSyncQueue(syncQueueRef.current.filter((q) => q.id !== outboxId));
         notifySaved(data.error || "Order rejected by domain guard.");
       }
     } catch {
@@ -1668,6 +1753,64 @@ export function AlbarkaMaterial3ERP({
     } finally {
       setPraTesting(false);
     }
+  }
+
+  async function handleVoidOrder(ord: Order) {
+    const reason = window.prompt(
+      `Void & refund invoice ${ord.invoiceNumber} (PKR ${ord.taxBreakdown.grandTotal.toLocaleString()})?\nEnter a reason (restores retail stock, reverses ledger & shift totals):`,
+      "Customer refund / order correction"
+    );
+    if (reason === null) return;
+    setVoidingOrderId(ord.id);
+    try {
+      const idemKey = `void-${ord.id}-${Date.now()}`;
+      const res = await fetch("/api/orders/void", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": idemKey,
+        },
+        body: JSON.stringify({ orderId: ord.id, reason: reason.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.order) {
+        if (data.db) {
+          setOrders(data.db.orders || []);
+          setProducts(data.db.products || []);
+          setParties(data.db.parties || []);
+          setLedger(data.db.ledger || []);
+          if (data.db.cashierShifts) setCashierShifts(data.db.cashierShifts);
+          if (data.db.immutableAuditLogs) setImmutableAuditLogs(data.db.immutableAuditLogs);
+        } else {
+          setOrders((prev) => prev.map((o) => (o.id === data.order.id ? data.order : o)));
+        }
+        notifySaved(
+          `Voided ${ord.invoiceNumber} (${data.creditNoteNumber || "Credit Note"}). Stock & ledger reversed.`
+        );
+      } else {
+        notifySaved(data.error || "Failed to void order.");
+      }
+    } catch {
+      notifySaved("Network error while voiding order.");
+    } finally {
+      setVoidingOrderId(null);
+    }
+  }
+
+  function handleRetryFailedSync(item: FailedQueuedMutation) {
+    const remainingFailed = failedSyncQueueRef.current.filter((f) => f.id !== item.id);
+    persistFailedSyncQueue(remainingFailed);
+    const { failedAt: _f, error: _e, httpStatus: _s, ...requeue } = item;
+    void _f;
+    void _e;
+    void _s;
+    const nextQueue = [...syncQueueRef.current, { ...requeue, userId: currentUserIdRef.current || requeue.userId }];
+    persistSyncQueue(nextQueue);
+    void flushSyncQueue(nextQueue);
+  }
+
+  function handleDismissFailedSync(itemId: string) {
+    persistFailedSyncQueue(failedSyncQueueRef.current.filter((f) => f.id !== itemId));
   }
 
   async function handleRetryPraOrder(orderId: string) {
@@ -3099,6 +3242,54 @@ export function AlbarkaMaterial3ERP({
 
         {/* Page Container (32px desktop / 16px mobile padding) */}
         <main className="p-4 sm:p-8 flex-1 max-w-[1600px] w-full mx-auto">
+          {failedSyncQueue.length > 0 && (
+            <div className="mb-5 rounded-2xl border border-md-error/40 bg-md-error-container/70 text-md-on-error-container p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-sm font-semibold">
+                  {failedSyncQueue.length} offline transaction(s) were rejected by the server and preserved for review
+                </div>
+                <span className="text-xs opacity-80">
+                  Nothing was deleted — retry after resolving the issue or dismiss once manually reconciled.
+                </span>
+              </div>
+              <div className="space-y-2">
+                {failedSyncQueue.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-3 flex-wrap rounded-xl bg-md-surface-container-lowest/90 text-md-on-surface px-3 py-2 text-xs border border-md-outline-variant"
+                  >
+                    <div className="space-y-0.5">
+                      <div className="font-semibold">
+                        {item.label || `${item.method} ${item.url}`}{" "}
+                        <span className="font-mono text-[11px] text-md-on-surface-variant">
+                          ({new Date(item.createdAt).toLocaleTimeString()})
+                        </span>
+                      </div>
+                      <div className="text-md-error">{item.error}</div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isAllowedOutboxEntry(item) && (
+                        <Button
+                          variant="tonal"
+                          size="sm"
+                          onClick={() => handleRetryFailedSync(item)}
+                        >
+                          Retry
+                        </Button>
+                      )}
+                      <Button
+                        variant="outlined"
+                        size="sm"
+                        onClick={() => handleDismissFailedSync(item.id)}
+                      >
+                        Dismiss
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           <div key={activeNav} className="md-anim-rise">
           {/* =============================================================== */}
           {/* PAGE 5.1: DASHBOARD                                             */}
@@ -3207,6 +3398,8 @@ export function AlbarkaMaterial3ERP({
               key={invoiceViewKey}
               initialMode={invoiceViewKey}
               tenantId={activeTenantId}
+              currentUserId={currentUser?.id}
+              currentUserName={currentUser?.name}
               parties={parties}
               products={products}
               invoices={erpInvoices}
@@ -3866,7 +4059,12 @@ export function AlbarkaMaterial3ERP({
                           className="hover:bg-md-surface-container-low transition"
                         >
                           <td className="py-3.5 px-4 font-mono font-medium text-md-primary">
-                            {ord.invoiceNumber}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className={ord.isVoided ? "line-through opacity-60" : ""}>
+                                {ord.invoiceNumber}
+                              </span>
+                              {ord.isVoided && <StatusChip label="VOIDED" variant="error" />}
+                            </div>
                           </td>
                           <td className="py-3.5 px-4 font-mono text-xs text-md-on-surface-variant">
                             {ord.praInvoiceNumber}
@@ -3888,8 +4086,9 @@ export function AlbarkaMaterial3ERP({
                           </td>
                           <td className="py-3.5 px-4 text-right">
                             <div className="inline-flex items-center justify-end gap-2">
-                              {(ord.praSyncStatus === "PENDING_OFFLINE" ||
-                                ord.praSyncStatus === "FAILED") &&
+                              {!ord.isVoided &&
+                                (ord.praSyncStatus === "PENDING_OFFLINE" ||
+                                  ord.praSyncStatus === "FAILED") &&
                                 resolveFiscalMode(praConfig) === "CLOUD_API" && (
                                   <Button
                                     variant="outlined"
@@ -3900,6 +4099,17 @@ export function AlbarkaMaterial3ERP({
                                     {retryingPraOrderId === ord.id
                                       ? "Syncing…"
                                       : "Retry PRA"}
+                                  </Button>
+                                )}
+                              {!ord.isVoided &&
+                                currentUser.role === "ADMIN" && (
+                                  <Button
+                                    variant="outlined"
+                                    size="sm"
+                                    disabled={voidingOrderId === ord.id}
+                                    onClick={() => void handleVoidOrder(ord)}
+                                  >
+                                    {voidingOrderId === ord.id ? "Voiding…" : "Void"}
                                   </Button>
                                 )}
                               <Button

@@ -119,8 +119,8 @@ export const POSService = {
 
     const snapshottedItems: CartItem[] = rawItems.map((item) => {
       const rawQty = Number(item.quantity);
-      if (!Number.isFinite(rawQty) || rawQty < 1 || !Number.isInteger(rawQty)) {
-        throw new Error(`Invalid quantity for item "${item.name || item.productId}": must be a positive whole number.`);
+      if (!Number.isFinite(rawQty) || rawQty < 1 || rawQty > 10_000 || !Number.isInteger(rawQty)) {
+        throw new Error(`Invalid quantity for item "${item.name || item.productId}": must be a whole number between 1 and 10,000.`);
       }
       const catalogProd = txDb.products.find(
         (p) => p.id === item.productId && p.tenantId === tenantId && !p.isArchived
@@ -136,6 +136,13 @@ export const POSService = {
       }
       const authoritativePrice = catalogVar.price;
       const authoritativeTaxMode = catalogProd.taxMode;
+      // P1-16: Retail items snapshot retailTaxRate (matching tax-calculator.ts), not restaurant cash/card rate.
+      const itemTaxRate =
+        authoritativeTaxMode === "EXEMPT"
+          ? 0
+          : catalogProd.segment === "RETAIL" && Number.isFinite(txDb.praConfig.retailTaxRate)
+          ? txDb.praConfig.retailTaxRate
+          : appliedRate;
 
       return {
         ...item,
@@ -150,7 +157,7 @@ export const POSService = {
         taxMode: authoritativeTaxMode,
         unitCostSnapshot:
           catalogVar.costPrice ?? Math.round(authoritativePrice * 0.6),
-        taxRateSnapshot: authoritativeTaxMode === "EXEMPT" ? 0 : appliedRate,
+        taxRateSnapshot: itemTaxRate,
       };
     });
 
@@ -167,21 +174,27 @@ export const POSService = {
     const grandTotal = serverTaxBreakdown.grandTotal;
     const grandTotalMinor = toMinorUnits(grandTotal);
 
-    // Enforce customer credit limit before deducting stock or issuing invoice
-    if (paymentMethod === "KHATA_CREDIT" && khataCustomer && khataCustomer.creditLimit > 0) {
+    // P1-18: Enforce customer credit limit strictly (creditLimit === 0 means NO credit allowed, not unlimited).
+    if (paymentMethod === "KHATA_CREDIT" && khataCustomer) {
+      const limitPkr = Number(khataCustomer.creditLimit) || 0;
+      if (limitPkr <= 0) {
+        throw new Error(
+          `Credit disabled for "${khataCustomer.name}": credit limit is PKR 0. Raise their credit limit in Ledger to allow Khata billing.`
+        );
+      }
       const currentBalMinor =
         khataCustomer.currentBalanceMinor !== undefined
           ? khataCustomer.currentBalanceMinor
           : toMinorUnits(khataCustomer.currentBalance);
-      const limitMinor = toMinorUnits(khataCustomer.creditLimit);
+      const limitMinor = toMinorUnits(limitPkr);
       if (currentBalMinor + grandTotalMinor > limitMinor) {
         throw new Error(
-          `Credit limit exceeded for "${khataCustomer.name}" (Limit: PKR ${khataCustomer.creditLimit.toLocaleString()}, Current balance + bill exceeds limit).`
+          `Credit limit exceeded for "${khataCustomer.name}" (Limit: PKR ${limitPkr.toLocaleString()}, Current balance + bill exceeds limit).`
         );
       }
     }
 
-    // Validate & normalize payment tenders server-side
+    // Validate & normalize payment tenders server-side (P1-8: bound cashPaid to prevent overflow/zero-net drift)
     let authoritativeCashPaid = 0;
     let authoritativeCardPaid = 0;
     let authoritativeChangeReturned = 0;
@@ -191,6 +204,9 @@ export const POSService = {
         throw new Error(
           `Insufficient cash tendered: received PKR ${Number.isFinite(rawCash) ? rawCash : 0}, total is PKR ${grandTotal}.`
         );
+      }
+      if (rawCash > grandTotal + 10_000_000) {
+        throw new Error("Cash tendered exceeds maximum allowed tender limit.");
       }
       authoritativeCashPaid = rawCash;
       authoritativeChangeReturned = Math.max(0, Number((rawCash - grandTotal).toFixed(2)));
@@ -432,5 +448,228 @@ export const POSService = {
     });
 
     return { order: newOrder, praPayload };
+  },
+
+  /**
+   * P0-3: Voids / refunds a previously completed POS order inside a tenant-locked ACID transaction:
+   * 1. Enforces `pos:sale:void` RBAC, active subscription, and OPEN fiscal periods
+   * 2. Rejects already-voided orders (no double refund)
+   * 3. Restores retail product & variant stock atomically
+   * 4. Posts a balanced reversing journal mirroring every original GL line (and credits Khata if credit sale)
+   * 5. Adjusts active OPEN cashier shift cash/card totals
+   * 6. Builds an official PRA/FBR Credit Note payload (`InvoiceType: 3`, `RefUSIN`)
+   * 7. Appends an immutable `REVERSE_VOID` audit entry
+   */
+  voidSaleTransaction(
+    txDb: DatabaseSchema,
+    originalOrder: Order,
+    reason: string,
+    actor: UserProfile
+  ) {
+    assertTenantFeature(txDb.tenant, "pos_terminal", "POS Void / Refund");
+    if (!hasGranularPermission(actor.role, "pos:sale:void")) {
+      throw new Error(
+        `RBAC Access Denied: "${actor.role}" lacks "pos:sale:void" permission to void or refund sales.`
+      );
+    }
+    if (originalOrder.isVoided) {
+      throw new Error(
+        `Order ${originalOrder.invoiceNumber} is already voided${
+          originalOrder.voidCreditNoteNumber ? ` (${originalOrder.voidCreditNoteNumber})` : ""
+        }.`
+      );
+    }
+
+    const voidedAt = new Date().toISOString();
+    AccountingService.assertFiscalPeriodOpen(txDb, originalOrder.createdAt);
+    AccountingService.assertFiscalPeriodOpen(txDb, voidedAt);
+
+    const tenantId = txDb.tenant.id;
+    const cleanReason =
+      String(reason || "").trim().slice(0, 240) || "Voided / refunded by manager";
+    const year = new Date().getFullYear();
+    const creditNoteNumber = nextSequentialNumber(txDb, "REVERSAL", "CN", year);
+
+    // 1. Restore retail stock atomically (both product-level and per-variant stockQty)
+    for (const item of originalOrder.items) {
+      if (item.segment !== "RETAIL") continue;
+      const pIdx = txDb.products.findIndex(
+        (p) => p.id === item.productId && p.tenantId === tenantId
+      );
+      if (pIdx === -1) continue;
+      const prod = txDb.products[pIdx];
+      const nextVariants = prod.variants.map((v) =>
+        v.id === item.variantId
+          ? {
+              ...v,
+              stockQty:
+                typeof v.stockQty === "number"
+                  ? v.stockQty + item.quantity
+                  : prod.variants.length === 1
+                  ? prod.stockQty + item.quantity
+                  : item.quantity,
+            }
+          : v
+      );
+      txDb.products[pIdx] = {
+        ...prod,
+        stockQty: prod.stockQty + item.quantity,
+        variants: nextVariants,
+      };
+    }
+
+    // 2. Build balanced mirrored GL reversal lines
+    const grandTotalMinor =
+      originalOrder.taxBreakdown.grandTotalMinor !== undefined
+        ? originalOrder.taxBreakdown.grandTotalMinor
+        : toMinorUnits(originalOrder.taxBreakdown.grandTotal);
+    const taxMinor = toMinorUnits(originalOrder.taxBreakdown.totalSalesTax);
+    const netRevenueMinor = Math.max(0, grandTotalMinor - taxMinor);
+
+    const sourceLines: DoubleEntryLine[] =
+      Array.isArray(originalOrder.journalLines) && originalOrder.journalLines.length > 0
+        ? originalOrder.journalLines
+        : [
+            {
+              accountCode:
+                originalOrder.paymentMethod === "KHATA_CREDIT" && originalOrder.khataAccountId
+                  ? `PARTY:${originalOrder.khataAccountId}`
+                  : "1010-CASH-CARD-DRAWER",
+              accountName:
+                originalOrder.paymentMethod === "KHATA_CREDIT"
+                  ? originalOrder.customerName || "Customer Khata"
+                  : "POS Settlement Asset",
+              debitMinor: grandTotalMinor,
+              creditMinor: 0,
+            },
+            {
+              accountCode: "4010-SALES-REVENUE",
+              accountName: "Restaurant & Retail Sales Revenue",
+              debitMinor: 0,
+              creditMinor: netRevenueMinor,
+            },
+            ...(taxMinor > 0
+              ? [
+                  {
+                    accountCode: "2210-PRA-GST-PAYABLE",
+                    accountName: "Punjab Revenue Authority GST Payable",
+                    debitMinor: 0,
+                    creditMinor: taxMinor,
+                  },
+                ]
+              : []),
+          ];
+
+    const mirroredLines: DoubleEntryLine[] = sourceLines.map((line) => ({
+      accountCode: line.accountCode,
+      accountName: line.accountName,
+      debitMinor: line.creditMinor,
+      creditMinor: line.debitMinor,
+    }));
+    assertBalancedJournal(mirroredLines);
+
+    // 3. Post reversing voucher (Khata credit sale vs Cash/Card POS GL)
+    if (
+      originalOrder.paymentMethod === "KHATA_CREDIT" &&
+      originalOrder.khataAccountId &&
+      grandTotalMinor > 0
+    ) {
+      AccountingService.postVoucher(
+        txDb,
+        {
+          partyId: originalOrder.khataAccountId,
+          debitPkr: 0,
+          creditPkr: originalOrder.taxBreakdown.grandTotal,
+          description: `VOID / REFUND ${creditNoteNumber} of POS Credit Bill ${originalOrder.invoiceNumber} (${cleanReason})`,
+          paymentMode: "REVERSAL_NOTE",
+          customVoucherNo: creditNoteNumber,
+          relatedOrderId: originalOrder.id,
+          customJournalLines: mirroredLines,
+        },
+        actor
+      );
+    } else if (grandTotalMinor > 0) {
+      txDb.ledger = [
+        {
+          id: `led-${crypto.randomUUID()}`,
+          tenantId,
+          branchId: actor.branchId || DEFAULT_BRANCH_ID,
+          createdAt: voidedAt,
+          partyId: "GL-POS-SALES",
+          partyName: "POS Sales Register",
+          partyType: "CUSTOMER",
+          voucherNo: creditNoteNumber,
+          description: `VOID / REFUND ${creditNoteNumber} of POS Sale ${originalOrder.invoiceNumber} (${cleanReason})`,
+          paymentMode: "REVERSAL_NOTE",
+          debit: 0,
+          credit: originalOrder.taxBreakdown.grandTotal,
+          balanceAfter: 0,
+          debitMinor: 0,
+          creditMinor: grandTotalMinor,
+          balanceAfterMinor: 0,
+          journalLines: mirroredLines,
+          relatedOrderId: originalOrder.id,
+          isReversal: true,
+          isImmutable: true,
+        },
+        ...(txDb.ledger || []),
+      ];
+    }
+
+    // 4. Deduct refunded cash/card amounts from active OPEN shift if present
+    if (txDb.cashierShifts && txDb.cashierShifts.length > 0) {
+      const actorBranch = actor.branchId || DEFAULT_BRANCH_ID;
+      const openShiftIdx = txDb.cashierShifts.findIndex(
+        (s) => s.status === "OPEN" && (!s.branchId || s.branchId === actorBranch)
+      );
+      if (openShiftIdx !== -1) {
+        const netCashCollectedMinor = toMinorUnits(
+          Math.max(0, originalOrder.cashPaid - originalOrder.changeReturned)
+        );
+        const cardCollectedMinor = toMinorUnits(originalOrder.cardPaid);
+        const currentShift = txDb.cashierShifts[openShiftIdx];
+        const nextCashSales = Math.max(0, currentShift.cashSalesMinor - netCashCollectedMinor);
+        const nextCardSales = Math.max(0, currentShift.cardSalesMinor - cardCollectedMinor);
+        txDb.cashierShifts[openShiftIdx] = {
+          ...currentShift,
+          cashSalesMinor: nextCashSales,
+          cardSalesMinor: nextCardSales,
+          expectedClosingCashMinor:
+            currentShift.openingFloatMinor +
+            nextCashSales -
+            currentShift.pettyCashPayoutsMinor,
+        };
+      }
+    }
+
+    // 5. Stamp in-memory copy & generate PRA/FBR Credit Note (InvoiceType: 3) payload
+    const voidedOrder: Order = {
+      ...originalOrder,
+      isVoided: true,
+      voidedAt,
+      voidedBy: `${actor.name} (${actor.role})`,
+      voidReason: cleanReason,
+      voidCreditNoteNumber: creditNoteNumber,
+    };
+    txDb.orders = txDb.orders.map((o) => (o.id === originalOrder.id ? voidedOrder : o));
+
+    const creditNotePraPayload = buildPRAPayload(originalOrder, txDb.praConfig, {
+      invoiceType: 3,
+      refUsin: originalOrder.usin,
+    });
+
+    appendAuditLog(txDb, {
+      tenantId,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      module: "POS",
+      action: "REVERSE_VOID",
+      entityType: "Order",
+      entityId: originalOrder.id,
+      summary: `Voided/refunded POS Invoice ${originalOrder.invoiceNumber} with Credit Note ${creditNoteNumber} (PKR ${originalOrder.taxBreakdown.grandTotal.toLocaleString()}): ${cleanReason}.`,
+    });
+
+    return { voidedOrder, creditNoteNumber, creditNotePraPayload };
   },
 };

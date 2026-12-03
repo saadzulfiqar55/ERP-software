@@ -51,6 +51,8 @@ import { PartyAccount, Product } from "@/lib/types";
 interface InvoicesViewProps {
   initialMode?: "LIST" | "NEW";
   tenantId?: string;
+  currentUserId?: string;
+  currentUserName?: string;
   parties: PartyAccount[];
   products: Product[];
   invoices?: ERPInvoice[];
@@ -62,6 +64,8 @@ interface InvoicesViewProps {
 export default function InvoicesView({
   initialMode = "LIST",
   tenantId,
+  currentUserId,
+  currentUserName,
   parties,
   products,
   invoices: controlledInvoices,
@@ -129,6 +133,8 @@ export default function InvoicesView({
           {
             id: idemKey,
             tenantId,
+            userId: currentUserId,
+            userName: currentUserName,
             url: "/api/invoices",
             method: "POST",
             payload,
