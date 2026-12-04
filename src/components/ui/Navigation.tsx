@@ -56,7 +56,7 @@ export function NavItem({
       type="button"
       onClick={onClick}
       aria-current={active ? "page" : undefined}
-      className={`w-full h-11.5 sm:h-12 px-4 rounded-full active:rounded-[16px] flex items-center justify-between gap-2 active:scale-[0.985] ${
+      className={`w-full h-11.5 sm:h-12 px-4 rounded-[24px] active:rounded-[16px] flex items-center justify-between gap-2 active:scale-[0.985] ${
         active
           ? "bg-md-nav-active-bg text-md-nav-active-text font-bold shadow-(--md-nav-active-shadow)"
           : "text-md-on-surface-variant hover:bg-md-surface-container-high/85 hover:text-md-on-surface font-medium"

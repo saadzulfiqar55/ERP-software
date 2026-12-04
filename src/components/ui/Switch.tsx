@@ -38,17 +38,17 @@ export function Switch({
         aria-checked={checked}
         aria-label={label || "Toggle switch"}
         onClick={() => onChange(!checked)}
-        className={`w-[52px] h-[32px] rounded-full p-1 flex items-center transition-all duration-200 shrink-0 ${
+        className={`relative w-[52px] h-[32px] rounded-[16px] p-1 flex items-center border transition-[background-color,border-color,box-shadow] duration-200 shrink-0 ${
           checked
-            ? "bg-md-primary justify-end shadow-[inset_0_1px_2px_rgba(0,0,0,0.15)]"
-            : "bg-md-surface-container-high border border-md-outline-variant justify-start hover:border-md-outline"
+            ? "bg-md-primary border-transparent shadow-[inset_0_1px_2px_rgba(0,0,0,0.15)]"
+            : "bg-md-surface-container-high border-md-outline-variant hover:border-md-outline"
         }`}
       >
         <span
-          className={`rounded-full flex items-center justify-center transition-all duration-200 ${
+          className={`w-6 h-6 rounded-full flex items-center justify-center transition-[transform,background-color] duration-200 ${
             checked
-              ? "w-6 h-6 bg-md-on-primary text-md-primary shadow-xs"
-              : "w-4 h-4 bg-md-on-surface-variant/70 ml-1"
+              ? "translate-x-[18px] scale-100 bg-md-on-primary text-md-primary shadow-xs"
+              : "translate-x-0 scale-[0.72] bg-md-on-surface-variant/80"
           }`}
         >
           {checked && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}
@@ -80,10 +80,10 @@ export function Checkbox({
         e.stopPropagation();
         onChange(!checked);
       }}
-      className={`w-[18px] h-[18px] rounded-[4px] flex items-center justify-center transition-all duration-150 ${
+      className={`w-[18px] h-[18px] rounded-[4px] border flex items-center justify-center transition-colors duration-150 ${
         checked
-          ? "bg-md-primary text-md-on-primary shadow-2xs"
-          : "border border-md-outline-variant bg-md-surface-container-lowest hover:border-md-primary"
+          ? "bg-md-primary border-md-primary text-md-on-primary shadow-2xs"
+          : "border-md-outline-variant bg-md-surface-container-lowest hover:border-md-primary"
       }`}
     >
       {checked && <Check className="w-3.5 h-3.5" strokeWidth={2.5} />}

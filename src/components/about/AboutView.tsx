@@ -60,7 +60,7 @@ const STACK_TAGS = [
  */
 export default function AboutView() {
   return (
-    <div className="space-y-6 max-w-5xl">
+    <div className="space-y-6">
       <PageHeader
         title="About StackLyra ERP"
         subtitle="Platform release status, engineering stack, and creator links"

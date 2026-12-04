@@ -86,59 +86,59 @@
 [data-theme="dark"] {
   color-scheme: dark;
 
-  /* True Black Background + Crisp White + Flame Orange + StackLyra Darker Navy */
+  /* High-Clarity Material 3 Dark Tonal Ladder (Obsidian Canvas -> Slate Cards -> Lifted Inner Pills) */
   --md-primary: #FF5B1F;
   --md-on-primary: #FFFFFF;
-  --md-primary-container: #2A1208;
-  --md-on-primary-container: #FF8C61;
-  --md-primary-strong: #FF7340;
+  --md-primary-container: #3D1A0C;
+  --md-on-primary-container: #FFB396;
+  --md-primary-strong: #FF7847;
 
-  --md-secondary: #0E1B3D;
+  --md-secondary: #22345E;
   --md-on-secondary: #FFFFFF;
-  --md-secondary-container: #0E1B3D;
-  --md-on-secondary-container: #FFFFFF;
+  --md-secondary-container: #1E2D4F;
+  --md-on-secondary-container: #E6EEFF;
 
-  --md-tertiary: #9E8BFF;
-  --md-tertiary-container: #1B1536;
-  --md-on-tertiary-container: #E7E0FF;
+  --md-tertiary: #A795FF;
+  --md-tertiary-container: #241C47;
+  --md-on-tertiary-container: #ECE6FF;
 
-  --md-error: #FF5A67;
-  --md-error-container: #330B10;
-  --md-on-error-container: #FFD4D8;
+  --md-error: #FF6470;
+  --md-error-container: #3E1219;
+  --md-on-error-container: #FFD6DA;
 
-  --md-success: #19C39A;
-  --md-success-container: #082921;
-  --md-on-success-container: #6EE7C8;
+  --md-success: #22D3A7;
+  --md-success-container: #0D3329;
+  --md-on-success-container: #7AF0D2;
 
   --md-warning: #FFC83D;
-  --md-warning-container: #2E2204;
-  --md-on-warning-container: #FFE082;
+  --md-warning-container: #3A2B08;
+  --md-on-warning-container: #FFE494;
 
-  --md-surface: #050608;
-  --md-on-surface: #FFFFFF;
-  --md-surface-container-lowest: #0C0E14;
-  --md-surface-container-low: #090B10;
-  --md-surface-container-high: #121622;
-  --md-surface-variant: #161B29;
-  --md-on-surface-variant: #A8B0C2;
-  --md-outline: #384054;
-  --md-outline-variant: #1B2133;
-  --md-divider: #161B29;
+  --md-surface: #0A0D14;
+  --md-on-surface: #F3F6FC;
+  --md-surface-container-lowest: #121824;
+  --md-surface-container-low: #1A2233;
+  --md-surface-container-high: #232E44;
+  --md-surface-variant: #1F293D;
+  --md-on-surface-variant: #A7B3C9;
+  --md-outline: #4B5B78;
+  --md-outline-variant: #2A364F;
+  --md-divider: #232E44;
 
-  /* High-Contrast Active Sidebar Nav Pill (Darker StackLyra Navy + Orange Accent on Black) */
-  --md-nav-active-bg: #0E1B3D;
+  /* High-Contrast Active Sidebar Nav Pill (Rich StackLyra Navy + Crisp Orange Accent) */
+  --md-nav-active-bg: #17274D;
   --md-nav-active-text: #FFFFFF;
-  --md-nav-active-icon: #FF5B1F;
-  --md-nav-active-ring: rgba(255, 91, 31, 0.50);
-  --md-nav-active-shadow: 0 2px 8px -1px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 91, 31, 0.48);
+  --md-nav-active-icon: #FF6B35;
+  --md-nav-active-ring: rgba(255, 91, 31, 0.55);
+  --md-nav-active-shadow: 0 2px 10px -1px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 91, 31, 0.52);
 
-  --md-card-shadow: 0 2px 10px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
-  --md-card-shadow-hover: 0 6px 16px -2px rgba(0, 0, 0, 0.7), inset 0 0 0 1px rgba(255, 91, 31, 0.36);
-  --md-tonal-shadow: 0 1px 4px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --md-elevation-1: 0 1px 4px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
-  --md-elevation-2: 0 3px 10px rgba(0, 0, 0, 0.65), inset 0 0 0 1px rgba(255, 255, 255, 0.07);
-  --md-elevation-3: 0 10px 24px rgba(0, 0, 0, 0.78), 0 22px 48px -8px rgba(0, 0, 0, 0.85), inset 0 0 0 1px rgba(255, 255, 255, 0.09);
-  --md-scrim: rgba(0, 0, 0, 0.78);
+  --md-card-shadow: 0 2px 12px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --md-card-shadow-hover: 0 6px 18px -2px rgba(0, 0, 0, 0.6), inset 0 0 0 1px rgba(255, 91, 31, 0.48);
+  --md-tonal-shadow: 0 1px 4px rgba(0, 0, 0, 0.35), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --md-elevation-1: 0 2px 6px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.09);
+  --md-elevation-2: 0 4px 12px rgba(0, 0, 0, 0.55), inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+  --md-elevation-3: 0 12px 28px rgba(0, 0, 0, 0.72), 0 24px 48px -8px rgba(0, 0, 0, 0.8), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  --md-scrim: rgba(4, 7, 14, 0.78);
 }
 
 @theme {
@@ -196,6 +196,8 @@
     font-size: 16px;
     text-rendering: optimizeLegibility;
     -webkit-text-size-adjust: 100%;
+    /* Reserve vertical scrollbar gutter so switching between short & tall views never shifts layout horizontally */
+    scrollbar-gutter: stable;
   }
 
   body {
@@ -241,17 +243,19 @@
   [role="switch"],
   input[type="checkbox"],
   input[type="radio"],
-  input[type="range"],
-  input[type="file"],
-  label {
+  input[type="file"] {
     cursor: pointer;
-    transition: background-color 220ms var(--md-spring-expressive),
-      color 220ms var(--md-spring-expressive),
-      border-color 220ms var(--md-spring-expressive),
-      border-radius 240ms var(--md-spring-spatial),
-      box-shadow 240ms var(--md-spring-expressive),
-      transform 260ms var(--md-spring-spatial),
+    transition: background-color 200ms var(--md-spring-expressive),
+      color 200ms var(--md-spring-expressive),
+      border-color 200ms var(--md-spring-expressive),
+      border-radius 180ms var(--md-spring-expressive),
+      box-shadow 220ms var(--md-spring-expressive),
+      transform 220ms var(--md-spring-expressive),
       opacity 180ms var(--md-spring-effects);
+  }
+
+  input[type="range"] {
+    cursor: pointer;
   }
 
   @media (prefers-reduced-motion: reduce) {

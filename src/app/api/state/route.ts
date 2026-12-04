@@ -242,7 +242,11 @@ export async function PUT(request: Request) {
         if (body.branding && typeof body.branding === "object") {
           const actor = await assertActorPermission(txDb, "settings:pra:manage");
           resolvedActor = actor;
-          const update = body.branding as { displayName?: unknown; logoDataUrl?: unknown };
+          const update = body.branding as {
+            displayName?: unknown;
+            logoDataUrl?: unknown;
+            themeColors?: unknown;
+          };
           txDb.tenant = {
             ...txDb.tenant,
             branding: applyBrandingUpdate(txDb.tenant.branding, update),
@@ -250,6 +254,11 @@ export async function PUT(request: Request) {
           const changed = [
             update.displayName !== undefined ? "business name" : "",
             update.logoDataUrl !== undefined ? (update.logoDataUrl ? "logo" : "logo removed") : "",
+            update.themeColors !== undefined
+              ? update.themeColors === null
+                ? "theme colors reset"
+                : "theme colors"
+              : "",
           ].filter(Boolean);
           appendAuditLog(txDb, {
             tenantId,

@@ -72,12 +72,24 @@ export interface TenantSubscription {
   features: SaaSFeatureKey[];
 }
 
+/** Per-tenant Material 3 brand accent overrides (Main / Secondary / Tertiary). */
+export interface TenantThemeColors {
+  /** Main / primary brand accent hex (e.g. "#FF5B1F"). */
+  primary?: string;
+  /** Secondary structural accent hex (e.g. "#0E1B3D"). */
+  secondary?: string;
+  /** Tertiary highlight accent hex (e.g. "#6C53D8"). */
+  tertiary?: string;
+}
+
 /** How a workspace presents itself inside the app and on receipts (set by the owner). */
 export interface TenantBranding {
   /** Name shown in the app header and on receipts; falls back to the workspace name. */
   displayName?: string;
   /** Small PNG/JPEG/WebP logo as a data URL (resized in the browser, size-capped on the server). */
   logoDataUrl?: string;
+  /** Custom brand color scheme applied across this tenant's workspace. */
+  themeColors?: TenantThemeColors;
 }
 
 export interface TenantOrganization {

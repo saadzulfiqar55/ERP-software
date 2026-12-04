@@ -24,12 +24,12 @@ export function Card({
       : "border-0 bg-md-surface-container-lowest shadow-(--md-card-shadow)";
 
   const interactiveClass = interactive
-    ? "hover:-translate-y-0.5 hover:shadow-(--md-card-shadow-hover) active:scale-[0.99]"
+    ? "hover:-translate-y-0.5 hover:shadow-(--md-card-shadow-hover)"
     : "";
 
   return (
     <div
-      className={`min-w-0 rounded-[22px] sm:rounded-[26px] p-4 sm:p-6 transition-all duration-200 ${surfaceClass} ${interactiveClass} ${className}`}
+      className={`min-w-0 rounded-[22px] sm:rounded-[26px] p-4 sm:p-6 transition-[transform,box-shadow,background-color,border-color] duration-200 ${surfaceClass} ${interactiveClass} ${className}`}
     >
       {children}
     </div>

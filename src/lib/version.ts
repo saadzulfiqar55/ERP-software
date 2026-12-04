@@ -66,6 +66,18 @@ export const ERP_VERSION_POLICY = {
 
 export const ERP_RELEASES: ReleaseNoteItem[] = [
   {
+    version: "v0.9.1",
+    stage: ERP_RELEASE_STAGE,
+    summary:
+      "Multi-tenant PRA/FBR fiscal integration, universal API idempotency, P0 financial & offline-queue hardening, high-speed 4-column POS terminal, and Material 3 design-system polish.",
+    highlights: [
+      "Universal Idempotency-Key + canonical SHA-256 fingerprint mismatch protection (409) across all mutating APIs, plus coalesced 5s /api/health caching",
+      "Multi-tenant PRA Punjab & FBR Pakistan e-IMS support (Cloud PRAL/FBR HTTPS, Local IMS localhost:8524 bridge, AES-256-GCM encrypted tokens, tamper-proof fiscal stamping, and /api/orders/pra-sync)",
+      "Closed all v0.9.0 audit P0s: POS order void/refund (/api/orders/void + InvoiceType 3 Credit Notes), mirrored multi-line GL reversals, atomic login/2FA lockouts, trial/billing expiry enforcement, and user-bound allowlisted offline outbox with durable failed-sync review",
+      "Fast 4-column POS terminal with upfront checkout panel, full-width Settings/About views, high-clarity dark mode tonal elevation, scrollbar-gutter stability, masked click-to-reveal session IDs, and CSS transition/border-radius collision fixes",
+    ],
+  },
+  {
     version: "v0.9.0",
     stage: ERP_RELEASE_STAGE,
     summary:

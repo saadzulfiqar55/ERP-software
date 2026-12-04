@@ -9,7 +9,6 @@ import {
   Croissant,
   Flame,
   Gift,
-  ImageIcon,
   Soup,
   Sparkles,
   UtensilsCrossed,
@@ -63,7 +62,7 @@ export default function DishVisual({
   }
 
   return (
-    <div className="relative h-40 w-full rounded-2xl bg-md-surface-container-low group-hover:bg-md-secondary-container/45 overflow-hidden flex flex-col justify-between transition-all duration-300 ease-out">
+    <div className="relative h-24 w-full rounded-xl bg-md-surface-container-low group-hover:bg-md-secondary-container/45 overflow-hidden flex flex-col justify-between transition-all duration-200 ease-out">
       {canEditImage && onImageUpload && (
         <input
           ref={fileInputRef}
@@ -75,35 +74,35 @@ export default function DishVisual({
       )}
 
       {product.imageUrl ? (
+        // eslint-disable-next-line @next/next/no-img-element -- user/bulk-imported product photo
         <img
           src={product.imageUrl}
           alt={product.name}
-          className="absolute inset-0 w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300 ease-out"
+          className="absolute inset-0 w-full h-full object-cover group-hover:scale-[1.04] transition-transform duration-200 ease-out"
         />
       ) : (
-        <div className="absolute inset-0 flex flex-col items-center justify-center p-4 text-center select-none">
-          <div className="w-11 h-11 rounded-2xl bg-md-primary-container text-md-on-primary-container group-hover:scale-105 flex items-center justify-center mb-2 transition-transform duration-250 ease-out">
-            <StationIcon className="w-5 h-5" strokeWidth={1.8} />
+        <div className="absolute inset-0 flex flex-col items-center justify-center p-2 text-center select-none">
+          <div className="w-8 h-8 rounded-xl bg-md-primary-container text-md-on-primary-container group-hover:scale-105 flex items-center justify-center transition-transform duration-200 ease-out">
+            <StationIcon className="w-4 h-4" strokeWidth={1.8} />
           </div>
-          <div className="flex items-center gap-1.5 text-xs font-medium text-md-on-surface-variant">
-            <ImageIcon className="w-3.5 h-3.5" strokeWidth={1.8} />
-            <span>Menu Image Placeholder</span>
-          </div>
-          <span className="text-[11px] text-md-on-surface-variant mt-0.5">
+          <span className="text-[10px] text-md-on-surface-variant mt-1 truncate max-w-full px-1">
             {station.label}
           </span>
         </div>
       )}
 
       {/* Top Overlay Badges */}
-      <div className="relative z-10 flex items-center justify-between p-2.5">
-        <div className="flex items-center gap-1.5">
-          <span className="font-mono text-xs font-medium text-md-on-surface bg-md-surface-container-lowest/95 px-2.5 py-1 rounded-lg shadow-2xs">
+      <div className="relative z-10 flex items-center justify-between p-1.5">
+        <div className="flex items-center gap-1">
+          <span className="font-mono text-[10px] font-medium text-md-on-surface bg-md-surface-container-lowest/90 px-1.5 py-0.5 rounded-md shadow-2xs">
             #{product.code}
           </span>
           {product.popular && (
-            <span className="inline-flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-lg bg-md-primary-container text-md-on-primary-container">
-              <Sparkles className="w-3 h-3" strokeWidth={1.8} /> Popular
+            <span
+              title="Popular item"
+              className="inline-flex items-center justify-center p-1 rounded-md bg-md-primary-container/95 text-md-on-primary-container shadow-2xs"
+            >
+              <Sparkles className="w-2.5 h-2.5" strokeWidth={2} />
             </span>
           )}
         </div>
@@ -115,29 +114,30 @@ export default function DishVisual({
               e.stopPropagation();
               fileInputRef.current?.click();
             }}
-            title="Upload Menu Item Photo"
-            className="border-0 flex items-center gap-1 px-2.5 py-1 rounded-lg bg-md-surface-container-lowest/95 hover:bg-md-primary text-md-on-surface hover:text-md-on-primary text-xs font-medium shadow-2xs transition-all duration-200"
+            title={product.imageUrl ? "Change item photo" : "Upload item photo"}
+            className={`border-0 flex items-center justify-center p-1 rounded-md bg-md-surface-container-lowest/90 hover:bg-md-primary text-md-on-surface hover:text-md-on-primary shadow-2xs transition-all duration-150 ${
+              product.imageUrl ? "opacity-0 group-hover:opacity-100 focus:opacity-100" : ""
+            }`}
           >
-            <Camera className="w-3.5 h-3.5" strokeWidth={1.8} />
-            <span>{product.imageUrl ? "Change" : "Photo"}</span>
+            <Camera className="w-3 h-3" strokeWidth={1.8} />
           </button>
         )}
       </div>
 
-      {/* Bottom Overlay Badges */}
-      <div className="relative z-10 flex items-center justify-between p-2.5">
-        <span className="text-xs font-medium px-2.5 py-1 rounded-lg bg-md-secondary-container text-md-on-secondary-container">
-          {product.segment === "RESTAURANT"
-            ? station.label
-            : `Stock: ${product.stockQty} ${product.unit}`}
-        </span>
-        <span className="text-xs font-medium px-2 py-1 rounded-lg bg-md-surface-container-lowest/95 text-md-on-surface-variant shadow-2xs">
-          {product.taxMode === "INCLUSIVE"
-            ? "GST Incl."
-            : product.taxMode === "EXEMPT"
-            ? "Exempt"
-            : "+PRA GST"}
-        </span>
+      {/* Bottom Overlay Badges (only show retail stock or non-default tax badge to keep photo clean) */}
+      <div className="relative z-10 flex items-center justify-between p-1.5">
+        {product.segment === "RETAIL" ? (
+          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-md-secondary-container/95 text-md-on-secondary-container">
+            {product.stockQty} {product.unit}
+          </span>
+        ) : (
+          <span />
+        )}
+        {product.taxMode !== "EXCLUSIVE" && (
+          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-md bg-md-surface-container-lowest/90 text-md-on-surface-variant shadow-2xs">
+            {product.taxMode === "INCLUSIVE" ? "Incl." : "Exempt"}
+          </span>
+        )}
       </div>
     </div>
   );

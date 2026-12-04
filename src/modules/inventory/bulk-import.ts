@@ -209,6 +209,36 @@ function parseSegment(raw: string): BusinessSegment | null {
   return null;
 }
 
+const SAFE_RASTER_DATA_URL = /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/i;
+const MAX_IMPORT_DATA_URL_LENGTH = 160_000;
+
+function sanitizeImportImageUrl(raw: string): { url: string; warning?: string } {
+  const s = raw.trim();
+  if (!s) return { url: "" };
+  if (/^https:\/\//i.test(s)) {
+    return { url: s.slice(0, 2048) };
+  }
+  if (/^data:image\//i.test(s)) {
+    if (s.length > MAX_IMPORT_DATA_URL_LENGTH) {
+      return {
+        url: "",
+        warning: "Embedded image ignored: exceeds 160 KB limit. Resize it before importing.",
+      };
+    }
+    if (!SAFE_RASTER_DATA_URL.test(s)) {
+      return {
+        url: "",
+        warning: "Embedded image ignored: only PNG, JPEG, and WebP data URLs are allowed.",
+      };
+    }
+    return { url: s };
+  }
+  return {
+    url: "",
+    warning: "Image link ignored: must start with https:// or be a PNG/JPEG/WebP data URL.",
+  };
+}
+
 function parseTaxMode(raw: string): TaxMode | null {
   const s = normaliseHeader(raw);
   if (!s) return null;
@@ -342,9 +372,10 @@ export function parseProductImport(
       errors.push({ line, message: "Code is longer than 40 characters." });
       continue;
     }
-    const imageUrl = get(row, "imageUrl");
-    if (imageUrl && !/^https:\/\//i.test(imageUrl)) {
-      warnings.push({ line, message: "Image link ignored: it must start with https://." });
+    const rawImageUrl = get(row, "imageUrl");
+    const { url: safeImageUrl, warning: imageWarning } = sanitizeImportImageUrl(rawImageUrl);
+    if (imageWarning) {
+      warnings.push({ line, message: imageWarning });
     }
 
     const variant: ParsedProductVariant = {
@@ -391,7 +422,7 @@ export function parseProductImport(
       stockQty: stockRaw,
       unit: (get(row, "unit") || (segment === "RETAIL" ? "pcs" : "Portion")).slice(0, 30),
       barcode: get(row, "barcode").slice(0, 64),
-      imageUrl: /^https:\/\//i.test(imageUrl) ? imageUrl.slice(0, 2048) : "",
+      imageUrl: safeImageUrl,
       popular: truthy(get(row, "popular")),
       variants: [variant],
     };

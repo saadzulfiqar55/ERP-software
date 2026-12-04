@@ -59,7 +59,7 @@ export function OutlinedTextField({
   return (
     <div className={`group flex flex-col ${className}`}>
       <div
-        className={`relative rounded-[14px] bg-md-surface-container-lowest border transition-all duration-200 ${containerStateStyles}`}
+        className={`relative rounded-[14px] bg-md-surface-container-lowest border transition-[border-color,box-shadow,background-color] duration-200 ${containerStateStyles}`}
       >
         <label
           htmlFor={options ? undefined : inputId}
@@ -90,7 +90,7 @@ export function OutlinedTextField({
             aria-describedby={hasHint ? hintId : undefined}
             placeholder={placeholder}
             onChange={(e) => onChange?.(e.target.value)}
-            className="w-full px-3.5 py-3 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none resize-y"
+            className="w-full px-3.5 py-3 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none focus-visible:outline-none resize-y"
           />
         ) : (
           <input
@@ -103,7 +103,7 @@ export function OutlinedTextField({
             aria-describedby={hasHint ? hintId : undefined}
             placeholder={placeholder}
             onChange={(e) => onChange?.(e.target.value)}
-            className={`w-full h-12 px-3.5 pt-0.5 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none ${
+            className={`w-full h-12 px-3.5 pt-0.5 rounded-[inherit] bg-transparent text-sm text-md-on-surface placeholder:text-md-on-surface-variant/60 outline-none focus-visible:outline-none ${
               mono ? "font-mono" : ""
             } ${readOnly ? "text-md-on-surface-variant" : ""}`}
           />
@@ -155,7 +155,7 @@ export function CompactField({
       value={value}
       placeholder={placeholder}
       onChange={(e) => onChange(e.target.value)}
-      className={`h-10 px-3.5 rounded-[14px] bg-md-surface-container-lowest border border-md-outline-variant hover:border-md-outline/80 focus:border-md-primary focus:ring-3 focus:ring-md-primary/15 text-sm text-md-on-surface placeholder:text-md-on-surface-variant/65 outline-none transition-all duration-200 ${
+      className={`h-10 px-3.5 rounded-[14px] bg-md-surface-container-lowest border border-md-outline-variant hover:border-md-outline/80 focus:border-md-primary focus:ring-3 focus:ring-md-primary/15 text-sm text-md-on-surface placeholder:text-md-on-surface-variant/65 outline-none focus-visible:outline-none transition-[border-color,box-shadow,background-color] duration-200 ${
         mono ? "font-mono tabular-nums" : ""
       } ${className}`}
     />

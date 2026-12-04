@@ -167,19 +167,20 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
         </div>
 
         {/* View Switcher */}
-        <div className="flex items-center justify-between px-6 py-3 bg-md-surface-container-lowest border-b border-md-divider gap-2 flex-wrap">
+        <div className="flex items-center justify-between px-5 py-2.5 bg-md-surface-container-lowest border-b border-md-divider gap-2 flex-wrap shrink-0">
           <SegmentedButton
             value={activeView}
             onChange={setActiveView}
             options={[
-              { value: "CUSTOMER_BILL", label: "80mm Customer Receipt" },
-              { value: "KOT", label: "Kitchen KOT Slip" },
-              { value: "PRA_JSON", label: "PRA e-IMS JSON" },
+              { value: "CUSTOMER_BILL", label: "80mm Receipt" },
+              { value: "KOT", label: "Kitchen KOT" },
+              { value: "PRA_JSON", label: "PRA JSON" },
             ]}
           />
 
           <Button
             variant="filled"
+            size="sm"
             disabled={activeView === "PRA_JSON"}
             icon={<Printer className="w-4 h-4" strokeWidth={1.8} />}
             onClick={() => window.print()}
@@ -188,12 +189,12 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
           </Button>
         </div>
 
-        {/* Body */}
-        <div className="p-6 overflow-y-auto flex-1 flex justify-center bg-md-surface">
+        {/* Body — items-start + h-fit ensures tall receipts expand inside the card border cleanly without clipping */}
+        <div className="p-5 overflow-y-auto flex-1 flex items-start justify-center bg-md-surface">
           {activeView === "CUSTOMER_BILL" && (
             <div
               id="printable-receipt"
-              className="w-[340px] bg-md-surface-container-lowest text-md-on-surface p-5 rounded-2xl border border-md-outline-variant font-mono text-xs leading-relaxed"
+              className="w-full max-w-[340px] h-fit shrink-0 bg-md-surface-container-lowest text-md-on-surface p-5 rounded-2xl border border-md-outline-variant shadow-(--md-elevation-1) font-mono text-xs leading-relaxed"
             >
               <div className="text-center border-b-2 border-dashed border-md-on-surface pb-3">
                 {logoUrl && (
@@ -300,14 +301,14 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
                     VOIDED / REFUNDED{order.voidCreditNoteNumber ? ` (${order.voidCreditNoteNumber})` : ""}
                   </div>
                 )}
-                <div className="bg-md-primary-container text-md-on-primary-container py-1 px-2 font-bold text-[11px] rounded">
+                <div className="bg-md-primary-container text-md-on-primary-container py-1 px-2 font-bold text-[11px] rounded break-all">
                   {order.praSyncStatus === "SIMULATED" ? "PREVIEW REF #: " : `${authorityShort} INV #: `}
                   {order.praInvoiceNumber}
                 </div>
                 <div className="py-1.5">
                   <PRAQrMatrix value={order.praQrPayload} />
                 </div>
-                <div className="text-[10px] font-medium">{verifyFooter}</div>
+                <div className="text-[10px] font-medium break-words">{verifyFooter}</div>
               </div>
             </div>
           )}
@@ -315,7 +316,7 @@ export default function ReceiptModal({ order, praConfig, onClose, logoUrl, busin
           {activeView === "KOT" && (
             <div
               id="printable-receipt"
-              className="w-[340px] bg-md-surface-container-lowest text-md-on-surface p-5 rounded-2xl border border-md-outline-variant font-mono text-xs"
+              className="w-full max-w-[340px] h-fit shrink-0 bg-md-surface-container-lowest text-md-on-surface p-5 rounded-2xl border border-md-outline-variant shadow-(--md-elevation-1) font-mono text-xs"
             >
               <div className="text-center border-b-2 border-md-on-surface pb-2 mb-3">
                 <div className="text-base font-bold">KITCHEN ORDER TICKET (KOT)</div>

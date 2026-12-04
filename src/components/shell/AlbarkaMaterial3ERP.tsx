@@ -98,6 +98,7 @@ import {
   Switch,
   ThemeSelector,
   ThemeToggle,
+  useThemePreference,
 } from "@/components/ui/m3";
 import type {
   ERPInvoice,
@@ -109,6 +110,11 @@ import DishVisual from "@/components/DishVisual";
 import { WorkspaceSplash } from "@/components/shell/WorkspaceSplash";
 import { BrandMark } from "@/components/ui/BrandMark";
 import { BusinessBrandingCard } from "@/components/settings/BusinessBrandingCard";
+import { TenantThemeColorsCard } from "@/components/settings/TenantThemeColorsCard";
+import {
+  applyTenantThemeColors,
+  clearTenantThemeColors,
+} from "@/lib/theme-colors";
 import {
   BulkImportDialog,
   type BulkImportResult,
@@ -303,6 +309,8 @@ export function AlbarkaMaterial3ERP({
   const [tableNumber, setTableNumber] = useState<string>("");
   const [waiterName, setWaiterName] = useState<string>("");
   const [manageFloorOpen, setManageFloorOpen] = useState<boolean>(false);
+  const [checkoutOptionsOpen, setCheckoutOptionsOpen] = useState<boolean>(false);
+  const [showSessionId, setShowSessionId] = useState<boolean>(false);
   const [newTableInput, setNewTableInput] = useState<string>("");
   const [newServerInput, setNewServerInput] = useState<string>("");
   const [customerName, setCustomerName] = useState<string>("");
@@ -402,6 +410,18 @@ export function AlbarkaMaterial3ERP({
   const [nextAdminPassword, setNextAdminPassword] = useState<string>("");
   const [confirmAdminPassword, setConfirmAdminPassword] = useState<string>("");
   const [savingAdminPassword, setSavingAdminPassword] = useState<boolean>(false);
+
+  const { resolvedTheme } = useThemePreference();
+
+  // Apply the signed-in tenant's custom Main / Secondary / Tertiary brand palette
+  // dynamically across both Light and Dark modes, and clear on sign-out.
+  useEffect(() => {
+    if (currentUser && tenant?.branding?.themeColors) {
+      applyTenantThemeColors(tenant.branding.themeColors, resolvedTheme);
+    } else {
+      clearTenantThemeColors();
+    }
+  }, [currentUser, tenant?.branding?.themeColors, resolvedTheme]);
 
   // Global Ctrl+K shortcut to open Command Palette
   useEffect(() => {
@@ -957,6 +977,7 @@ export function AlbarkaMaterial3ERP({
   /** Clears the signed-in view and removes cached tenant data from browser storage (P0-3). */
   function resetToSignedOut() {
     clearTenantCrashStore(activeTenantIdRef.current);
+    clearTenantThemeColors();
     setActiveSession(null);
     setCurrentUser(null);
     setProducts([]);
@@ -3037,23 +3058,39 @@ export function AlbarkaMaterial3ERP({
         </div>
 
         {/* Bottom Active User Chip */}
-        <div className="hidden lg:flex items-center justify-between px-3 py-2.5 rounded-2xl bg-md-surface-container-lowest border border-md-outline-variant">
-          <div className="flex items-center gap-2.5 min-w-0">
+        <div className="hidden lg:flex items-center justify-between gap-2 px-3 py-2.5 rounded-2xl bg-md-surface-container-lowest border border-md-outline-variant">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
             <Avatar initials={currentUser.avatarInitials} size="sm" />
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               <div className="text-xs font-medium text-md-on-surface truncate">
                 {currentUser.name}
               </div>
-              <div className="text-[11px] text-md-on-surface-variant font-mono">
-                {currentUser.role} · {activeSession?.sessionId || "JWT"}
-              </div>
+              <button
+                type="button"
+                onClick={() => setShowSessionId((prev) => !prev)}
+                title={showSessionId ? "Hide session ID" : "Click to reveal full session ID"}
+                className="block max-w-full text-left text-[11px] text-md-on-surface-variant hover:text-md-on-surface font-mono transition-colors"
+              >
+                {showSessionId ? (
+                  <span className="break-all">
+                    {currentUser.role} · {activeSession?.sessionId || "JWT"}
+                  </span>
+                ) : (
+                  <span className="block truncate">
+                    {currentUser.role} ·{" "}
+                    {activeSession?.sessionId
+                      ? `•••${activeSession.sessionId.slice(-4)}`
+                      : "Active"}
+                  </span>
+                )}
+              </button>
             </div>
           </div>
           <Button
             variant="icon"
             aria-label="Sign out"
             onClick={handleLogoutSession}
-            className="w-9! h-9!"
+            className="w-9! h-9! shrink-0"
           >
             <LogOut className="w-4 h-4" strokeWidth={1.8} />
           </Button>
@@ -3111,8 +3148,9 @@ export function AlbarkaMaterial3ERP({
       {/* 2. MAIN CONTENT AREA + MATERIAL 3 TOP BAR                           */}
       {/* =================================================================== */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Top Bar */}
-        <header className="sticky top-0 z-20 bg-md-surface/85 backdrop-blur-md supports-[backdrop-filter]:bg-md-surface/75 px-3 sm:px-8 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-4 border-b border-md-divider">
+        {/* Top Bar — shares exact max-w-[1600px] + px-3 sm:px-5 container as <main> for vertical alignment */}
+        <header className="sticky top-0 z-20 bg-md-surface/85 backdrop-blur-md supports-[backdrop-filter]:bg-md-surface/75 border-b border-md-divider">
+          <div className="max-w-[1600px] w-full mx-auto px-3 sm:px-5 py-2.5 sm:py-3 flex items-center justify-between gap-2 sm:gap-4">
           <div className="flex items-center gap-2 sm:gap-3 flex-1 min-w-0 max-w-2xl">
             <Button
               variant="icon"
@@ -3238,10 +3276,11 @@ export function AlbarkaMaterial3ERP({
               </div>
             )}
           </div>
+          </div>
         </header>
 
-        {/* Page Container (32px desktop / 16px mobile padding) */}
-        <main className="p-4 sm:p-8 flex-1 max-w-[1600px] w-full mx-auto">
+        {/* Page Container (matches <header> px-3 sm:px-5 & max-w-[1600px] exactly) */}
+        <main className="px-3 sm:px-5 py-4 sm:py-5 flex-1 max-w-[1600px] w-full mx-auto">
           {failedSyncQueue.length > 0 && (
             <div className="mb-5 rounded-2xl border border-md-error/40 bg-md-error-container/70 text-md-on-error-container p-4 space-y-2.5">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -3413,10 +3452,10 @@ export function AlbarkaMaterial3ERP({
           {/* POS TERMINAL (HYBRID RESTAURANT + RETAIL COUNTER)               */}
           {/* =============================================================== */}
           {activeNav === "pos" && (
-            <div className="space-y-6">
+            <div className="space-y-4">
               <PageHeader
                 title="POS Terminal"
-                subtitle="Hybrid Desi Restaurant Dining (KOT) & Retail Barcode Checkout with Live PRA e-IMS"
+                subtitle="Fast 4-column counter menu with instant upfront checkout & live PRA e-IMS"
                 actions={
                   <SegmentedButton
                     value={segmentFilter}
@@ -3430,35 +3469,35 @@ export function AlbarkaMaterial3ERP({
                 }
               />
 
-              <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-                {/* LEFT 8 COLS: MENU CARDS */}
-                <div className="xl:col-span-8 space-y-5">
-                  <Card className="p-4! space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+                {/* LEFT 8 COLS: COMPACT 4-COLUMN MENU CARDS */}
+                <div className="xl:col-span-8 space-y-3">
+                  <Card className="p-3! space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <form
                         onSubmit={handleBarcodeScan}
-                        className="flex items-center gap-2 flex-1 min-w-0 w-full sm:w-auto sm:max-w-sm"
+                        className="flex items-center gap-1.5 flex-1 min-w-0 w-full sm:w-auto sm:max-w-xs"
                       >
                         <CompactField
                           value={barcodeInput}
                           onChange={setBarcodeInput}
-                          placeholder="Scan barcode or SKU (101, 501)…"
+                          placeholder="Scan barcode or SKU…"
                           className="flex-1 min-w-0"
                         />
                         <Button type="submit" variant="tonal" size="sm">
-                          Add SKU
+                          Add
                         </Button>
                       </form>
 
                       <CompactField
                         value={searchQuery}
                         onChange={setSearchQuery}
-                        placeholder="Filter Karahi, BBQ, Pulao, Halwa…"
-                        className="w-full sm:w-64 min-w-0"
+                        placeholder="Search menu items…"
+                        className="w-full sm:w-60 min-w-0"
                       />
                     </div>
 
-                    <div className="flex items-center gap-2 overflow-x-auto py-1.5 px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                    <div className="flex items-center gap-1.5 overflow-x-auto py-0.5 px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                       {categories.map((cat) => (
                         <FilterChip
                           key={cat}
@@ -3470,7 +3509,7 @@ export function AlbarkaMaterial3ERP({
                     </div>
                   </Card>
 
-                  {/* Product Grid */}
+                  {/* 4-Column Space-Efficient Product Grid */}
                   {filteredProducts.length === 0 ? (
                     <Card className="flex flex-col items-center justify-center py-6 gap-3">
                       <EmptyState
@@ -3507,16 +3546,15 @@ export function AlbarkaMaterial3ERP({
                       )}
                     </Card>
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
                       {filteredProducts.map((product) => (
                         <Card
                           key={product.id}
                           interactive
-                          className="p-4! flex flex-col justify-between group cursor-pointer"
+                          className="p-2.5! rounded-2xl! flex flex-col justify-between group cursor-pointer"
                         >
                           <div
                             onClick={() => {
-                              // With several sizes, the cashier picks one from the buttons below.
                               if (product.variants.length === 1) {
                                 addToCart(product, product.variants[0]);
                               }
@@ -3527,27 +3565,30 @@ export function AlbarkaMaterial3ERP({
                               canEditImage={canManageInventory}
                               onImageUpload={handleUpdateProductImage}
                             />
-                            <div className="mt-3 px-0.5">
-                              <div className="text-xs font-medium text-md-on-surface-variant">
+                            <div className="mt-2 px-0.5">
+                              <div className="text-[10px] font-medium uppercase tracking-wide text-md-on-surface-variant truncate">
                                 {product.category}
                               </div>
-                              <h3 className="text-base font-medium text-md-on-surface mt-0.5">
+                              <h3
+                                title={product.name}
+                                className="text-[13px] font-semibold text-md-on-surface leading-tight line-clamp-1 mt-0.5"
+                              >
                                 {product.name}
                               </h3>
                             </div>
                           </div>
 
-                          <div className="mt-4 pt-3 border-t border-md-divider grid grid-cols-1 gap-2">
+                          <div className="mt-2 pt-2 border-t border-md-divider grid grid-cols-1 gap-1">
                             {product.variants.map((variant) => (
                               <button
                                 key={variant.id}
                                 type="button"
                                 onClick={() => addToCart(product, variant)}
-                                className="w-full h-10 px-4 rounded-full border-0 bg-md-surface-container-low hover:bg-md-primary text-md-on-surface hover:text-md-on-primary text-xs font-medium flex items-center justify-between transition-all duration-150 hover:-translate-y-px hover:scale-[1.01] active:scale-[0.985]"
+                                className="w-full h-7 px-2.5 rounded-lg border-0 bg-md-surface-container-low hover:bg-md-primary text-md-on-surface hover:text-md-on-primary text-[11px] font-medium flex items-center justify-between gap-1 transition-all duration-150 active:scale-[0.98]"
                               >
-                                <span>{variant.name}</span>
-                                <span className="font-mono tabular-nums font-semibold">
-                                  PKR {variant.price.toLocaleString()} +
+                                <span className="truncate">{variant.name}</span>
+                                <span className="font-mono tabular-nums font-semibold shrink-0">
+                                  {variant.price.toLocaleString()} +
                                 </span>
                               </button>
                             ))}
@@ -3558,322 +3599,131 @@ export function AlbarkaMaterial3ERP({
                   )}
                 </div>
 
-                {/* RIGHT 4 COLS: BILLING & PRA FISCALIZATION */}
-                <Card className="xl:col-span-4 space-y-4 lg:sticky lg:top-24">
-                  <div className="flex flex-wrap gap-1.5">
-                    {(
-                      [
-                        { id: "DINE_IN", label: "Dine-in" },
-                        { id: "TAKEAWAY", label: "Takeaway" },
-                        { id: "DELIVERY", label: "Delivery" },
-                        { id: "RETAIL_COUNTER", label: "Retail" },
-                      ] as const
-                    ).map((m) => (
-                      <FilterChip
-                        key={m.id}
-                        label={m.label}
-                        selected={orderType === m.id}
-                        onClick={() => setOrderType(m.id)}
-                      />
-                    ))}
-                  </div>
-
-                  {orderType === "DINE_IN" ? (
-                    <div className="space-y-2.5 pt-1">
-                      <div className="grid grid-cols-2 gap-3">
-                        <OutlinedTextField
-                          label="Table"
-                          value={tableNumber}
-                          onChange={setTableNumber}
-                          options={
-                            restaurantTables.length > 0
-                              ? restaurantTables.map((t) => ({
-                                  value: t,
-                                  label: t,
-                                }))
-                              : [{ value: "", label: "No tables added" }]
-                          }
-                        />
-                        <OutlinedTextField
-                          label="Server"
-                          value={waiterName}
-                          onChange={setWaiterName}
-                          options={
-                            servers.length > 0
-                              ? servers.map((w) => ({ value: w, label: w }))
-                              : [{ value: "", label: "No servers added" }]
-                          }
-                        />
-                      </div>
-
-                      {canManageInventory && (
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-md-on-surface-variant">
-                            {restaurantTables.length} tables · {servers.length} servers
+                {/* RIGHT 4 COLS: STREAMLINED UPFRONT CHECKOUT PANEL */}
+                <Card className="xl:col-span-4 p-4! space-y-3 xl:sticky xl:top-20">
+                  {/* 1. Upfront Total + Primary Checkout CTA */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-end justify-between gap-2 tabular-nums">
+                      <div>
+                        <div className="text-xs font-semibold text-md-on-surface flex items-center gap-1.5">
+                          <span>Current Bill</span>
+                          <span className="px-1.5 py-0.5 rounded-md bg-md-surface-container-low text-[10px] font-mono text-md-on-surface-variant">
+                            {cart.reduce((sum, i) => sum + i.quantity, 0)} items
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => setManageFloorOpen((prev) => !prev)}
-                            className="font-medium text-md-primary hover:underline"
-                          >
-                            {manageFloorOpen ? "Done editing" : "+ Manage tables & servers"}
-                          </button>
                         </div>
-                      )}
-
-                      {manageFloorOpen && canManageInventory && (
-                        <div className="p-3 rounded-xl bg-md-surface-container-low space-y-3 text-xs">
-                          <div className="space-y-1.5">
-                            <div className="font-medium text-md-on-surface">
-                              Tables
-                            </div>
-                            <div className="flex gap-1.5">
-                              <CompactField
-                                value={newTableInput}
-                                onChange={setNewTableInput}
-                                placeholder="e.g. Table 1 or VIP-2"
-                                className="flex-1"
-                              />
-                              <Button
-                                type="button"
-                                variant="tonal"
-                                size="sm"
-                                onClick={() => void handleAddTable()}
-                              >
-                                Add
-                              </Button>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {restaurantTables.map((t) => (
-                                <span
-                                  key={t}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-md-surface-container-lowest border border-md-outline-variant text-md-on-surface"
-                                >
-                                  <span>{t}</span>
-                                  <button
-                                    type="button"
-                                    aria-label={`Remove table ${t}`}
-                                    onClick={() => void handleRemoveTable(t)}
-                                    className="text-md-error hover:opacity-75"
-                                  >
-                                    <X className="w-3 h-3" />
-                                  </button>
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-
-                          <div className="space-y-1.5 pt-2 border-t border-md-divider">
-                            <div className="font-medium text-md-on-surface">
-                              Servers
-                            </div>
-                            <div className="flex gap-1.5">
-                              <CompactField
-                                value={newServerInput}
-                                onChange={setNewServerInput}
-                                placeholder="e.g. Ahmed Ali"
-                                className="flex-1"
-                              />
-                              <Button
-                                type="button"
-                                variant="tonal"
-                                size="sm"
-                                onClick={() => void handleAddServer()}
-                              >
-                                Add
-                              </Button>
-                            </div>
-                            <div className="flex flex-wrap gap-1.5 pt-1">
-                              {servers.map((s) => (
-                                <span
-                                  key={s}
-                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-md-surface-container-lowest border border-md-outline-variant text-md-on-surface"
-                                >
-                                  <span>{s}</span>
-                                  <button
-                                    type="button"
-                                    aria-label={`Remove server ${s}`}
-                                    onClick={() => void handleRemoveServer(s)}
-                                    className="text-md-error hover:opacity-75"
-                                  >
-                                    <X className="w-3 h-3" />
-                                  </button>
-                                </span>
-                              ))}
-                            </div>
-                          </div>
+                        <div className="text-[11px] text-md-on-surface-variant mt-0.5">
+                          Sub {liveTaxBreakdown.grossSubtotal.toLocaleString()} · GST{" "}
+                          {liveTaxBreakdown.totalSalesTax.toLocaleString()}
+                          {liveTaxBreakdown.discountAmount > 0
+                            ? ` · Disc -${liveTaxBreakdown.discountAmount.toLocaleString()}`
+                            : ""}
+                          {(liveTaxBreakdown.posServiceFee ?? 0) > 0
+                            ? ` · Fee ${liveTaxBreakdown.posServiceFee}`
+                            : ""}
                         </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-3 pt-1">
-                      <OutlinedTextField
-                        label="Customer"
-                        value={customerName}
-                        onChange={setCustomerName}
-                      />
-                      <OutlinedTextField
-                        label="Phone"
-                        value={customerPhone}
-                        onChange={setCustomerPhone}
-                      />
-                    </div>
-                  )}
-
-                  {/* Cart Items */}
-                  <div className="border-t border-b border-md-divider py-3 max-h-64 overflow-y-auto space-y-2.5">
-                    {cart.length === 0 ? (
-                      <div className="text-center py-6 text-xs text-md-on-surface-variant">
-                        Tap any menu card or scan a barcode to add items.
                       </div>
-                    ) : (
-                      cart.map((item) => (
-                        <div
-                          key={item.cartItemId}
-                          className="p-3 rounded-xl bg-md-surface-container-low space-y-2 text-sm"
-                        >
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
-                              <div className="font-medium text-md-on-surface">
-                                {item.name}{" "}
-                                <span className="text-xs text-md-primary">
-                                  [{item.variantName}]
-                                </span>
-                              </div>
-                              <div className="text-xs font-mono text-md-on-surface-variant tabular-nums">
-                                PKR {item.unitPrice.toLocaleString()} ×{" "}
-                                {item.quantity}
-                              </div>
-                            </div>
-                            <div className="font-mono font-medium tabular-nums text-md-on-surface">
-                              {(item.unitPrice * item.quantity).toLocaleString()}
-                            </div>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateQuantity(item.cartItemId, -1)
-                                }
-                                className="w-7 h-7 rounded-full border-0 bg-md-surface-container-lowest hover:bg-md-secondary-container shadow-xs text-xs font-bold transition-all duration-150 hover:scale-105 active:scale-95"
-                              >
-                                -
-                              </button>
-                              <span className="w-6 text-center font-mono text-xs font-medium tabular-nums">
-                                {item.quantity}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  updateQuantity(item.cartItemId, 1)
-                                }
-                                className="w-7 h-7 rounded-full border-0 bg-md-surface-container-lowest hover:bg-md-secondary-container shadow-xs text-xs font-bold transition-all duration-150 hover:scale-105 active:scale-95"
-                              >
-                                +
-                              </button>
-                            </div>
-
-                            {item.segment === "RESTAURANT" && (
-                              <CompactSelect
-                                variant="subtle"
-                                minMenuWidth={190}
-                                value={item.notes || ""}
-                                placeholder="Chef note…"
-                                ariaLabel="Chef note"
-                                onChange={(val) =>
-                                  updateItemNote(item.cartItemId, val)
-                                }
-                                options={[
-                                  { value: "", label: "Chef note…" },
-                                  ...QUICK_CHEF_NOTES.map((n) => ({
-                                    value: n,
-                                    label: n,
-                                  })),
-                                ]}
-                              />
-                            )}
-
-                            <button
-                              type="button"
-                              onClick={() =>
-                                updateQuantity(item.cartItemId, -item.quantity)
-                              }
-                              aria-label="Remove item"
-                              className="text-md-on-surface-variant hover:text-md-error p-1"
-                            >
-                              <Trash2 className="w-4 h-4" strokeWidth={1.8} />
-                            </button>
-                          </div>
+                      <div className="text-right">
+                        <div className="text-2xl font-mono font-bold text-md-primary-strong leading-none">
+                          PKR {liveTaxBreakdown.grandTotal.toLocaleString()}
                         </div>
-                      ))
-                    )}
+                      </div>
+                    </div>
+
+                    <Button
+                      variant="filled"
+                      size="lg"
+                      className="w-full"
+                      disabled={cart.length === 0 || submittingOrder}
+                      icon={<Printer className="w-4 h-4" strokeWidth={1.8} />}
+                      onClick={handleCheckout}
+                    >
+                      {submittingOrder
+                        ? "Fiscalizing…"
+                        : cart.length === 0
+                        ? "Add items to checkout"
+                        : `Checkout & Print · PKR ${liveTaxBreakdown.grandTotal.toLocaleString()}`}
+                    </Button>
                   </div>
 
-                  {/* Payment Mode FilterChips */}
-                  <div className="space-y-2">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-md-on-surface-variant">
-                        Payment mode (Auto PRA GST)
-                      </span>
-                      <StatusChip
-                        label={`Cash ${praConfig.cashTaxRate}% · Card ${praConfig.cardTaxRate}%`}
-                        variant="primary"
-                      />
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
+                  {/* 2. Compact Order Type Bar + Payment Method Strip */}
+                  <div className="space-y-2 pt-1 border-t border-md-divider">
+                    <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-md-surface-container-low">
                       {(
                         [
-                          { id: "CASH", label: `Cash (${praConfig.cashTaxRate}%)` },
-                          { id: "CARD", label: `Card (${praConfig.cardTaxRate}%)` },
-                          {
-                            id: "JAZZCASH_EASYPAISA",
-                            label: `Raast / QR (${praConfig.cardTaxRate}%)`,
-                          },
-                          { id: "SPLIT", label: "Split" },
-                          { id: "KHATA_CREDIT", label: "Customer Khata" },
+                          { id: "DINE_IN", label: "Dine-in" },
+                          { id: "TAKEAWAY", label: "Takeaway" },
+                          { id: "DELIVERY", label: "Delivery" },
+                          { id: "RETAIL_COUNTER", label: "Retail" },
                         ] as const
-                      ).map((pm) => (
-                        <FilterChip
-                          key={pm.id}
-                          label={pm.label}
-                          selected={paymentMethod === pm.id}
-                          onClick={() => setPaymentMethod(pm.id)}
-                        />
+                      ).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => setOrderType(m.id)}
+                          className={`h-7 rounded-lg text-[11px] font-medium transition-all ${
+                            orderType === m.id
+                              ? "bg-md-secondary text-md-on-secondary shadow-2xs"
+                              : "text-md-on-surface-variant hover:text-md-on-surface"
+                          }`}
+                        >
+                          {m.label}
+                        </button>
                       ))}
                     </div>
 
-                    {/* Payment-specific controls: Cash Tendered, Split Ratio, Customer Khata Picker */}
+                    <div className="grid grid-cols-5 gap-1">
+                      {(
+                        [
+                          { id: "CASH", label: `Cash`, sub: `${praConfig.cashTaxRate}%` },
+                          { id: "CARD", label: `Card`, sub: `${praConfig.cardTaxRate}%` },
+                          { id: "JAZZCASH_EASYPAISA", label: `QR`, sub: `${praConfig.cardTaxRate}%` },
+                          { id: "SPLIT", label: "Split", sub: "Mix" },
+                          { id: "KHATA_CREDIT", label: "Khata", sub: "Cr" },
+                        ] as const
+                      ).map((pm) => (
+                        <button
+                          key={pm.id}
+                          type="button"
+                          onClick={() => setPaymentMethod(pm.id)}
+                          className={`py-1.5 px-1 rounded-xl border text-center transition-all leading-tight ${
+                            paymentMethod === pm.id
+                              ? "bg-md-primary text-md-on-primary border-md-primary shadow-2xs"
+                              : "bg-md-surface-container-low text-md-on-surface border-md-outline-variant/60 hover:bg-md-surface-container-high"
+                          }`}
+                        >
+                          <div className="text-[11px] font-semibold">{pm.label}</div>
+                          <div
+                            className={`text-[9px] font-mono ${
+                              paymentMethod === pm.id ? "opacity-90" : "text-md-on-surface-variant"
+                            }`}
+                          >
+                            {pm.sub}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+
                     {paymentMethod === "CASH" && (
-                      <div className="pt-2 space-y-1.5">
-                        <OutlinedTextField
-                          label="Cash received (PKR)"
-                          type="number"
-                          mono
+                      <div className="flex items-center gap-2 pt-0.5">
+                        <CompactField
                           value={cashTendered}
-                          placeholder={String(liveTaxBreakdown.grandTotal)}
                           onChange={setCashTendered}
+                          placeholder={`Cash received (PKR ${liveTaxBreakdown.grandTotal.toLocaleString()})`}
+                          className="flex-1 font-mono"
                         />
                         {Number(cashTendered) > liveTaxBreakdown.grandTotal && (
-                          <div className="flex justify-between text-xs px-1 font-mono text-md-success font-medium">
-                            <span>Change due</span>
-                            <span>
-                              PKR{" "}
-                              {(
-                                Number(cashTendered) - liveTaxBreakdown.grandTotal
-                              ).toLocaleString()}
-                            </span>
+                          <div className="shrink-0 px-2.5 py-1.5 rounded-xl bg-md-success-container text-md-on-success-container text-xs font-mono font-semibold tabular-nums">
+                            Chg {(Number(cashTendered) - liveTaxBreakdown.grandTotal).toLocaleString()}
                           </div>
                         )}
                       </div>
                     )}
 
                     {paymentMethod === "SPLIT" && (
-                      <div className="pt-2 p-3 rounded-xl bg-md-surface-container-low space-y-2 text-xs">
+                      <div className="p-2.5 rounded-xl bg-md-surface-container-low space-y-1.5 text-xs border border-md-outline-variant/50">
                         <div className="flex justify-between font-medium text-md-on-surface">
-                          <span>Cash: {Math.round(splitCashRatio * 100)}%</span>
-                          <span>Card: {Math.round((1 - splitCashRatio) * 100)}%</span>
+                          <span>Cash {Math.round(splitCashRatio * 100)}% (PKR {Math.round(liveTaxBreakdown.grandTotal * splitCashRatio).toLocaleString()})</span>
+                          <span>Card {Math.round((1 - splitCashRatio) * 100)}%</span>
                         </div>
                         <input
                           type="range"
@@ -3885,19 +3735,11 @@ export function AlbarkaMaterial3ERP({
                           onChange={(e) => setSplitCashRatio(Number(e.target.value) / 100)}
                           className="w-full accent-(--md-primary)"
                         />
-                        <div className="flex justify-between font-mono text-md-on-surface-variant">
-                          <span>
-                            PKR {Math.round(liveTaxBreakdown.grandTotal * splitCashRatio).toLocaleString()} cash
-                          </span>
-                          <span>
-                            PKR {(liveTaxBreakdown.grandTotal - Math.round(liveTaxBreakdown.grandTotal * splitCashRatio)).toLocaleString()} card
-                          </span>
-                        </div>
                       </div>
                     )}
 
                     {paymentMethod === "KHATA_CREDIT" && (
-                      <div className="pt-2">
+                      <div>
                         {parties.filter((p) => p.type === "CUSTOMER").length > 0 ? (
                           <OutlinedTextField
                             label="Customer Khata account"
@@ -3911,92 +3753,307 @@ export function AlbarkaMaterial3ERP({
                               }))}
                           />
                         ) : (
-                          <div className="text-xs text-md-error bg-md-error-container/50 rounded-xl px-3 py-2">
-                            Add a Customer party in Accounting / Khata before billing on credit.
+                          <div className="text-xs text-md-error bg-md-error-container/60 rounded-xl px-3 py-2">
+                            Add a Customer party in Ledger before billing on credit.
                           </div>
                         )}
                       </div>
                     )}
+                  </div>
 
-                    {/* Discount (Manager/Admin), Buyer NTN/CNIC & Service Charge */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2">
-                      {currentUser?.permissions.canApproveDiscounts && (
-                        <OutlinedTextField
-                          label="Discount (PKR)"
-                          type="number"
-                          mono
-                          value={discountAmount || ""}
-                          placeholder="0"
-                          onChange={(v) =>
-                            setDiscountAmount(Math.max(0, Number(v) || 0))
-                          }
-                        />
+                  {/* 3. Clean Scrollable Cart List */}
+                  <div className="border-t border-b border-md-divider py-2 space-y-1.5">
+                    {cart.length > 0 && (
+                      <div className="flex items-center justify-between text-[11px] text-md-on-surface-variant px-0.5 pb-0.5">
+                        <span>Order items</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCart([]);
+                            setDiscountAmount(0);
+                            setCashTendered("");
+                          }}
+                          className="text-md-error hover:underline font-medium"
+                        >
+                          Clear
+                        </button>
+                      </div>
+                    )}
+                    <div className="max-h-60 overflow-y-auto [scrollbar-gutter:stable] [scrollbar-width:thin] space-y-1.5 pr-0.5">
+                      {cart.length === 0 ? (
+                        <div className="text-center py-5 text-xs text-md-on-surface-variant">
+                          Tap any item card or scan a SKU to build an order.
+                        </div>
+                      ) : (
+                        cart.map((item) => (
+                          <div
+                            key={item.cartItemId}
+                            className="p-2 rounded-xl bg-md-surface-container-low border border-md-outline-variant/40 space-y-1.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="font-medium text-md-on-surface truncate">
+                                  {item.name}{" "}
+                                  <span className="text-[11px] text-md-primary font-normal">
+                                    · {item.variantName}
+                                  </span>
+                                </div>
+                              </div>
+                              <div className="font-mono font-semibold tabular-nums text-md-on-surface shrink-0">
+                                {(item.unitPrice * item.quantity).toLocaleString()}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuantity(item.cartItemId, -1)}
+                                  className="w-6 h-6 rounded-full border border-md-outline-variant/60 bg-md-surface-container-lowest hover:bg-md-secondary-container text-xs font-bold transition-all active:scale-95"
+                                >
+                                  -
+                                </button>
+                                <span className="w-5 text-center font-mono text-xs font-medium tabular-nums">
+                                  {item.quantity}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuantity(item.cartItemId, 1)}
+                                  className="w-6 h-6 rounded-full border border-md-outline-variant/60 bg-md-surface-container-lowest hover:bg-md-secondary-container text-xs font-bold transition-all active:scale-95"
+                                >
+                                  +
+                                </button>
+                                <span className="text-[10px] font-mono text-md-on-surface-variant ml-1">
+                                  @{item.unitPrice.toLocaleString()}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-1">
+                                {item.segment === "RESTAURANT" && (
+                                  <CompactSelect
+                                    variant="subtle"
+                                    minMenuWidth={155}
+                                    value={item.notes || ""}
+                                    placeholder="Note…"
+                                    ariaLabel="Chef note"
+                                    onChange={(val) => updateItemNote(item.cartItemId, val)}
+                                    options={[
+                                      { value: "", label: "Note…" },
+                                      ...QUICK_CHEF_NOTES.map((n) => ({
+                                        value: n,
+                                        label: n,
+                                      })),
+                                    ]}
+                                  />
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => updateQuantity(item.cartItemId, -item.quantity)}
+                                  aria-label="Remove item"
+                                  className="text-md-on-surface-variant hover:text-md-error p-1"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" strokeWidth={1.8} />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        ))
                       )}
-                      <OutlinedTextField
-                        label="Buyer NTN / CNIC (optional)"
-                        mono
-                        value={buyerNtnCnic}
-                        placeholder="e.g. 1234567-8"
-                        onChange={setBuyerNtnCnic}
-                      />
                     </div>
-                    {praConfig.serviceChargePercent > 0 && (
-                      <Switch
-                        checked={includeServiceCharge}
-                        onChange={setIncludeServiceCharge}
-                        label={`Service charge (${praConfig.serviceChargePercent}%)`}
-                      />
+                  </div>
+
+                  {/* 4. Collapsible Order Details & Options (Table/Customer, Discount, NTN, Service Charge) */}
+                  <div className="space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => setCheckoutOptionsOpen((prev) => !prev)}
+                      className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-md-surface-container-low hover:bg-md-surface-container-high border border-md-outline-variant/50 text-xs transition-colors"
+                    >
+                      <span className="font-medium text-md-on-surface truncate">
+                        {orderType === "DINE_IN"
+                          ? `${tableNumber || "No table"} · ${waiterName || "No server"}`
+                          : customerName || "Walk-in customer"}
+                        {discountAmount > 0 ? ` · Disc ${discountAmount}` : ""}
+                      </span>
+                      <span className="text-[11px] font-medium text-md-primary shrink-0 ml-2">
+                        {checkoutOptionsOpen ? "Hide options ▴" : "Options ▾"}
+                      </span>
+                    </button>
+
+                    {checkoutOptionsOpen && (
+                      <div className="space-y-2.5 pt-1">
+                        {orderType === "DINE_IN" ? (
+                          <div className="space-y-2">
+                            <div className="grid grid-cols-2 gap-2">
+                              <OutlinedTextField
+                                label="Table"
+                                value={tableNumber}
+                                onChange={setTableNumber}
+                                options={
+                                  restaurantTables.length > 0
+                                    ? restaurantTables.map((t) => ({ value: t, label: t }))
+                                    : [{ value: "", label: "No tables added" }]
+                                }
+                              />
+                              <OutlinedTextField
+                                label="Server"
+                                value={waiterName}
+                                onChange={setWaiterName}
+                                options={
+                                  servers.length > 0
+                                    ? servers.map((w) => ({ value: w, label: w }))
+                                    : [{ value: "", label: "No servers added" }]
+                                }
+                              />
+                            </div>
+
+                            {canManageInventory && (
+                              <div className="flex items-center justify-between text-[11px]">
+                                <span className="text-md-on-surface-variant">
+                                  {restaurantTables.length} tables · {servers.length} servers
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => setManageFloorOpen((prev) => !prev)}
+                                  className="font-medium text-md-primary hover:underline"
+                                >
+                                  {manageFloorOpen ? "Done editing" : "+ Manage tables & servers"}
+                                </button>
+                              </div>
+                            )}
+
+                            {manageFloorOpen && canManageInventory && (
+                              <div className="p-2.5 rounded-xl bg-md-surface-container-low border border-md-outline-variant/50 space-y-2.5 text-xs">
+                                <div className="space-y-1.5">
+                                  <div className="font-medium text-md-on-surface">Tables</div>
+                                  <div className="flex gap-1.5">
+                                    <CompactField
+                                      value={newTableInput}
+                                      onChange={setNewTableInput}
+                                      placeholder="e.g. Table 1 or VIP-2"
+                                      className="flex-1"
+                                    />
+                                    <Button
+                                      type="button"
+                                      variant="tonal"
+                                      size="sm"
+                                      onClick={() => void handleAddTable()}
+                                    >
+                                      Add
+                                    </Button>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5 pt-1">
+                                    {restaurantTables.map((t) => (
+                                      <span
+                                        key={t}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-md-surface-container-lowest border border-md-outline-variant text-md-on-surface"
+                                      >
+                                        <span>{t}</span>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove table ${t}`}
+                                          onClick={() => void handleRemoveTable(t)}
+                                          className="text-md-error hover:opacity-75"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+
+                                <div className="space-y-1.5 pt-2 border-t border-md-divider">
+                                  <div className="font-medium text-md-on-surface">Servers</div>
+                                  <div className="flex gap-1.5">
+                                    <CompactField
+                                      value={newServerInput}
+                                      onChange={setNewServerInput}
+                                      placeholder="e.g. Ahmed Ali"
+                                      className="flex-1"
+                                    />
+                                    <Button
+                                      type="button"
+                                      variant="tonal"
+                                      size="sm"
+                                      onClick={() => void handleAddServer()}
+                                    >
+                                      Add
+                                    </Button>
+                                  </div>
+                                  <div className="flex flex-wrap gap-1.5 pt-1">
+                                    {servers.map((s) => (
+                                      <span
+                                        key={s}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-md-surface-container-lowest border border-md-outline-variant text-md-on-surface"
+                                      >
+                                        <span>{s}</span>
+                                        <button
+                                          type="button"
+                                          aria-label={`Remove server ${s}`}
+                                          onClick={() => void handleRemoveServer(s)}
+                                          className="text-md-error hover:opacity-75"
+                                        >
+                                          <X className="w-3 h-3" />
+                                        </button>
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 gap-2">
+                            <OutlinedTextField
+                              label="Customer"
+                              value={customerName}
+                              onChange={setCustomerName}
+                            />
+                            <OutlinedTextField
+                              label="Phone"
+                              value={customerPhone}
+                              onChange={setCustomerPhone}
+                            />
+                          </div>
+                        )}
+
+                        <div className="grid grid-cols-2 gap-2">
+                          {currentUser?.permissions.canApproveDiscounts && (
+                            <OutlinedTextField
+                              label="Discount (PKR)"
+                              type="number"
+                              mono
+                              value={discountAmount || ""}
+                              placeholder="0"
+                              onChange={(v) =>
+                                setDiscountAmount(Math.max(0, Number(v) || 0))
+                              }
+                            />
+                          )}
+                          <OutlinedTextField
+                            label="Buyer NTN / CNIC"
+                            mono
+                            value={buyerNtnCnic}
+                            placeholder="Optional"
+                            onChange={setBuyerNtnCnic}
+                          />
+                        </div>
+
+                        {praConfig.serviceChargePercent > 0 && (
+                          <Switch
+                            checked={includeServiceCharge}
+                            onChange={setIncludeServiceCharge}
+                            label={`Service charge (${praConfig.serviceChargePercent}%)`}
+                          />
+                        )}
+
+                        <div className="text-[11px] text-md-on-surface-variant flex justify-between px-1 font-mono tabular-nums">
+                          <span>Cash ({praConfig.cashTaxRate}%): PKR {cashComparison.grandTotal.toLocaleString()}</span>
+                          <span>Card ({praConfig.cardTaxRate}%): PKR {cardComparison.grandTotal.toLocaleString()}</span>
+                        </div>
+                      </div>
                     )}
                   </div>
-
-                  {/* Totals Summary (surface-container-low) */}
-                  <div className="p-4 rounded-2xl bg-md-surface-container-low space-y-1.5 text-sm tabular-nums">
-                    <div className="flex justify-between text-md-on-surface-variant">
-                      <span>Subtotal</span>
-                      <span className="font-mono text-md-on-surface">
-                        PKR {liveTaxBreakdown.grossSubtotal.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-md-on-surface-variant">
-                      <span>
-                        PRA GST ({liveTaxBreakdown.effectiveTaxRateLabel})
-                      </span>
-                      <span className="font-mono text-md-primary font-medium">
-                        + PKR {liveTaxBreakdown.totalSalesTax.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="pt-2 border-t border-md-divider flex items-baseline justify-between">
-                      <span className="font-semibold text-md-on-surface">
-                        Total payable
-                      </span>
-                      <span className="text-2xl font-mono font-medium text-md-primary-strong">
-                        PKR {liveTaxBreakdown.grandTotal.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="pt-1 text-xs text-md-on-surface-variant flex justify-between">
-                      <span>
-                        Cash ({praConfig.cashTaxRate}%): PKR{" "}
-                        {cashComparison.grandTotal.toLocaleString()}
-                      </span>
-                      <span>
-                        Card ({praConfig.cardTaxRate}%): PKR{" "}
-                        {cardComparison.grandTotal.toLocaleString()}
-                      </span>
-                    </div>
-                  </div>
-
-                  <Button
-                    variant="filled"
-                    size="lg"
-                    className="w-full"
-                    disabled={cart.length === 0 || submittingOrder}
-                    icon={<Printer className="w-4 h-4" strokeWidth={1.8} />}
-                    onClick={handleCheckout}
-                  >
-                    {submittingOrder
-                      ? "Fiscalizing with PRA…"
-                      : `Complete & print PRA bill (PKR ${liveTaxBreakdown.grandTotal.toLocaleString()})`}
-                  </Button>
                 </Card>
               </div>
             </div>
@@ -5226,7 +5283,7 @@ export function AlbarkaMaterial3ERP({
           {/* SETTINGS, SAAS BILLING, PRA e-IMS, JWT, POSTGRES & AUDIT LOG    */}
           {/* =============================================================== */}
           {activeNav === "settings" && (
-            <div className="space-y-6 max-w-5xl">
+            <div className="space-y-6">
               <PageHeader
                 title="Settings, SaaS billing & PRA configuration"
                 subtitle="Manage your organization subscription plan, Supabase PostgreSQL connection, Punjab Revenue Authority e-IMS, and audit logs"
@@ -5740,9 +5797,29 @@ export function AlbarkaMaterial3ERP({
                       <h2 className="text-base font-semibold text-md-on-surface">
                         This session
                       </h2>
-                      <p className="text-xs text-md-on-surface-variant">
-                        Session ID: {activeSession?.sessionId} · Holder:{" "}
-                        {activeSession?.userName} ({activeSession?.userRole})
+                      <p className="text-xs text-md-on-surface-variant flex items-center gap-1.5 flex-wrap">
+                        <span>
+                          Session ID:{" "}
+                          <span className="font-mono break-all">
+                            {showSessionId
+                              ? activeSession?.sessionId || "—"
+                              : activeSession?.sessionId
+                              ? `••••••${activeSession.sessionId.slice(-4)}`
+                              : "—"}
+                          </span>
+                        </span>
+                        {activeSession?.sessionId && (
+                          <button
+                            type="button"
+                            onClick={() => setShowSessionId((prev) => !prev)}
+                            className="text-md-primary hover:underline font-medium"
+                          >
+                            {showSessionId ? "Hide" : "Reveal"}
+                          </button>
+                        )}
+                        <span>
+                          · Holder: {activeSession?.userName} ({activeSession?.userRole})
+                        </span>
                       </p>
                     </div>
                     <div className="flex gap-2">
@@ -5859,48 +5936,31 @@ export function AlbarkaMaterial3ERP({
               )}
 
               {settingsSubTab === "APPEARANCE" && (
-                <Card className="space-y-6">
-                  <div className="flex flex-wrap items-center justify-between gap-4">
-                    <div>
-                      <h2 className="font-display text-lg font-bold text-md-on-surface">
-                        Material 3 Expressive · StackLyra Theme
-                      </h2>
-                      <p className="text-xs text-md-on-surface-variant mt-0.5">
-                        Unified with stacklyra.com (Warm Ivory, Deep Navy &amp; Flame Orange). Switch between Light, Dark, or OS preference.
-                      </p>
+                <div className="space-y-5">
+                  <Card>
+                    <div className="flex flex-wrap items-center justify-between gap-4">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-md-on-surface">
+                          Display Mode
+                        </h2>
+                        <p className="text-xs text-md-on-surface-variant mt-0.5">
+                          Switch between Light, Dark, or your device&apos;s OS preference. Your brand color scheme adapts automatically to both modes.
+                        </p>
+                      </div>
+                      <ThemeSelector />
                     </div>
-                    <ThemeSelector />
-                  </div>
+                  </Card>
 
-                  <div className="pt-4 border-t border-md-divider space-y-2.5">
-                    <div className="text-xs font-semibold uppercase tracking-wider text-md-on-surface-variant">
-                      Active StackLyra Brand Palette
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
-                      {[
-                        { name: "Flame Orange", hex: "#FF5B1F", bg: "bg-[#FF5B1F]", text: "text-white" },
-                        { name: "Deep Navy", hex: "#0E1B3D", bg: "bg-[#0E1B3D]", text: "text-[#FAF8F3]" },
-                        { name: "Warm Ivory", hex: "#FAF8F3", bg: "bg-[#FAF8F3]", text: "text-[#0E1B3D]" },
-                        { name: "Warm Sand", hex: "#F1EDE3", bg: "bg-[#F1EDE3]", text: "text-[#0E1B3D]" },
-                        { name: "Fresh Mint", hex: "#19C39A", bg: "bg-[#19C39A]", text: "text-[#064E3B]" },
-                        { name: "Warm Sun", hex: "#FFC83D", bg: "bg-[#FFC83D]", text: "text-[#4D3300]" },
-                        { name: "Soft Lilac", hex: "#B9A6FF", bg: "bg-[#B9A6FF]", text: "text-[#24135E]" },
-                      ].map((swatch) => (
-                        <div
-                          key={swatch.hex}
-                          className={`p-3 rounded-2xl border border-md-outline-variant/60 ${swatch.bg} ${swatch.text} flex flex-col justify-between min-h-[72px]`}
-                        >
-                          <span className="text-xs font-bold leading-tight">
-                            {swatch.name}
-                          </span>
-                          <span className="text-[11px] font-mono opacity-85">
-                            {swatch.hex}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </Card>
+                  <TenantThemeColorsCard
+                    tenant={tenant}
+                    canEdit={canManagePra}
+                    onTenantUpdated={(nextTenant) => {
+                      setTenant(nextTenant);
+                      saveWorkspaceCache({ tenant: nextTenant });
+                    }}
+                    onNotify={notifySaved}
+                  />
+                </div>
               )}
             </div>
           )}

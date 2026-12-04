@@ -22,14 +22,16 @@ export function Button({
   className = "",
   ...props
 }: M3ButtonProps) {
+  // Use finite pill radii (20px–24px) rather than Tailwind v4 `rounded-full` (`calc(infinity * 1px)`)
+  // so `active:rounded-*` morphs smoothly without snapping to square corners on release.
   const sizeStyles =
     variant === "icon"
-      ? "w-10 h-10 sm:w-11 sm:h-11 rounded-full active:rounded-[14px] justify-center p-0"
+      ? "w-10 h-10 sm:w-11 sm:h-11 rounded-[22px] active:rounded-[14px] p-0"
       : size === "sm"
-      ? "h-9 px-3.5 sm:px-4 text-xs gap-1.5 rounded-full active:rounded-[12px]"
+      ? "h-9 px-3.5 sm:px-4 text-xs gap-1.5 rounded-[18px] active:rounded-[12px]"
       : size === "lg"
-      ? "h-11 sm:h-12 px-5 sm:px-6 text-sm gap-2 rounded-full active:rounded-[16px]"
-      : "h-10 px-4 sm:px-5 text-sm gap-2 rounded-full active:rounded-[14px]";
+      ? "h-11 sm:h-12 px-5 sm:px-6 text-sm gap-2 rounded-[24px] active:rounded-[16px]"
+      : "h-10 px-4 sm:px-5 text-sm gap-2 rounded-[20px] active:rounded-[14px]";
 
   const variantStyles = {
     filled:
@@ -38,7 +40,7 @@ export function Button({
       "border-0 bg-md-primary-container text-md-on-primary-container font-semibold tracking-[0.005em] hover:bg-md-primary hover:text-md-on-primary hover:shadow-[0_2px_6px_-1px_rgba(255,91,31,0.28)] active:scale-[0.975] disabled:opacity-40 disabled:pointer-events-none",
     outlined:
       "border border-md-outline-variant bg-md-surface-container-lowest text-md-on-surface font-semibold tracking-[0.005em] hover:bg-md-secondary-container hover:border-transparent hover:text-md-on-secondary-container active:scale-[0.975] disabled:opacity-40 disabled:pointer-events-none",
-    text: "border-0 bg-transparent text-md-primary font-semibold tracking-[0.005em] px-3 hover:bg-md-primary-container/60 active:scale-[0.975] disabled:opacity-40 disabled:pointer-events-none",
+    text: "border-0 bg-transparent text-md-primary font-semibold tracking-[0.005em] hover:bg-md-primary-container/60 active:scale-[0.975] disabled:opacity-40 disabled:pointer-events-none",
     icon: "border-0 bg-transparent text-md-on-surface-variant hover:bg-md-surface-container-high hover:text-md-on-surface active:scale-[0.93]",
   }[variant];
 

@@ -82,8 +82,8 @@ export function FilterChip({
       aria-pressed={selected}
       className={`border-0 h-9 px-3.5 sm:px-4 inline-flex items-center shrink-0 whitespace-nowrap gap-1.5 text-xs font-semibold tracking-[0.01em] select-none active:scale-[0.96] ${
         selected
-          ? "rounded-full bg-md-primary text-md-on-primary shadow-[0_1px_4px_rgba(255,91,31,0.26)] hover:bg-md-primary-strong"
-          : "rounded-xl bg-md-surface-container-low text-md-on-surface-variant hover:bg-md-surface-container-high hover:text-md-on-surface"
+          ? "rounded-[18px] bg-md-primary text-md-on-primary shadow-[0_1px_4px_rgba(255,91,31,0.26)] hover:bg-md-primary-strong"
+          : "rounded-[12px] bg-md-surface-container-low text-md-on-surface-variant hover:bg-md-surface-container-high hover:text-md-on-surface"
       }`}
     >
       {selected && (

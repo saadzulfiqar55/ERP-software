@@ -260,7 +260,7 @@ export function M3Select({
         onClick={() => {
           if (!disabled) setOpen((prev) => !prev);
         }}
-        className={`border-0 w-full h-12 pl-3.5 pr-3 rounded-[inherit] bg-transparent text-left text-sm flex items-center justify-between gap-2 outline-none ${
+        className={`border-0 w-full h-12 pl-3.5 pr-3 rounded-[inherit] bg-transparent text-left text-sm flex items-center justify-between gap-2 outline-none focus-visible:outline-none ${
           mono ? "font-mono" : ""
         } ${
           disabled
