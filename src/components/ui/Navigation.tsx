@@ -74,13 +74,14 @@ export function NavItem({
       </div>
       {badgeCount !== undefined && badgeCount > 0 && (
         <span
+          title={`${badgeCount.toLocaleString()} item(s)`}
           className={`shrink-0 text-xs font-mono font-bold tabular-nums px-2 py-0.5 rounded-full ${
             active
               ? "bg-md-primary text-md-on-primary"
               : "bg-md-surface-container-lowest text-md-on-surface-variant border border-md-outline-variant/80"
           }`}
         >
-          {badgeCount}
+          {badgeCount > 99 ? "99+" : badgeCount}
         </span>
       )}
     </button>

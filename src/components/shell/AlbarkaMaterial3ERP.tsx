@@ -311,6 +311,24 @@ export function AlbarkaMaterial3ERP({
   const [manageFloorOpen, setManageFloorOpen] = useState<boolean>(false);
   const [checkoutOptionsOpen, setCheckoutOptionsOpen] = useState<boolean>(false);
   const [showSessionId, setShowSessionId] = useState<boolean>(false);
+
+  // Sales Register Search, Date & Status Filters (server-backed via GET /api/orders)
+  const [salesSearch, setSalesSearch] = useState<string>("");
+  const [salesDateRange, setSalesDateRange] = useState<
+    "ALL" | "TODAY" | "7D" | "30D" | "CUSTOM"
+  >("ALL");
+  const [salesFromDate, setSalesFromDate] = useState<string>("");
+  const [salesToDate, setSalesToDate] = useState<string>("");
+  const [salesStatusFilter, setSalesStatusFilter] = useState<
+    "ALL" | "CONFIRMED" | "VOIDED" | "PRA_PENDING"
+  >("ALL");
+  const [salesFilteredItems, setSalesFilteredItems] = useState<Order[] | null>(
+    null
+  );
+  const [salesFilteredCursor, setSalesFilteredCursor] = useState<string | null>(
+    null
+  );
+  const [salesFilterLoading, setSalesFilterLoading] = useState<boolean>(false);
   const [newTableInput, setNewTableInput] = useState<string>("");
   const [newServerInput, setNewServerInput] = useState<string>("");
   const [customerName, setCustomerName] = useState<string>("");
@@ -982,6 +1000,13 @@ export function AlbarkaMaterial3ERP({
     setCurrentUser(null);
     setProducts([]);
     setOrders([]);
+    setSalesSearch("");
+    setSalesDateRange("ALL");
+    setSalesFromDate("");
+    setSalesToDate("");
+    setSalesStatusFilter("ALL");
+    setSalesFilteredItems(null);
+    setSalesFilteredCursor(null);
     setErpInvoices([]);
     setLedger([]);
     setParties([]);
@@ -1805,6 +1830,9 @@ export function AlbarkaMaterial3ERP({
         } else {
           setOrders((prev) => prev.map((o) => (o.id === data.order.id ? data.order : o)));
         }
+        setSalesFilteredItems((prev) =>
+          prev ? prev.map((o) => (o.id === data.order.id ? data.order : o)) : prev
+        );
         notifySaved(
           `Voided ${ord.invoiceNumber} (${data.creditNoteNumber || "Credit Note"}). Stock & ledger reversed.`
         );
@@ -1846,6 +1874,9 @@ export function AlbarkaMaterial3ERP({
       if (res.ok && data.order) {
         setOrders((prev) =>
           prev.map((o) => (o.id === data.order.id ? data.order : o))
+        );
+        setSalesFilteredItems((prev) =>
+          prev ? prev.map((o) => (o.id === data.order.id ? data.order : o)) : prev
         );
         if (data.order.praSyncStatus === "SYNCED") {
           notifySaved(`Fiscalized! Official # ${data.order.praInvoiceNumber}`);
@@ -2415,6 +2446,118 @@ export function AlbarkaMaterial3ERP({
     }
   }
 
+  const salesQueryParams = useMemo(() => {
+    const q = salesSearch.trim();
+    let fromIso = "";
+    let toIso = "";
+    const now = new Date();
+    if (salesDateRange === "TODAY") {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      fromIso = start.toISOString();
+    } else if (salesDateRange === "7D") {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6);
+      fromIso = start.toISOString();
+    } else if (salesDateRange === "30D") {
+      const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29);
+      fromIso = start.toISOString();
+    } else if (salesDateRange === "CUSTOM") {
+      if (salesFromDate) {
+        const d = new Date(`${salesFromDate}T00:00:00`);
+        if (!Number.isNaN(d.getTime())) fromIso = d.toISOString();
+      }
+      if (salesToDate) {
+        const d = new Date(`${salesToDate}T00:00:00`);
+        if (!Number.isNaN(d.getTime())) {
+          d.setDate(d.getDate() + 1);
+          toIso = d.toISOString();
+        }
+      }
+    }
+    const isActive = Boolean(q || fromIso || toIso);
+    return { q, fromIso, toIso, isActive };
+  }, [salesSearch, salesDateRange, salesFromDate, salesToDate]);
+
+  useEffect(() => {
+    if (!currentUser || activeNav !== "sales") return;
+    if (!salesQueryParams.isActive) {
+      setSalesFilteredItems(null);
+      setSalesFilteredCursor(null);
+      setSalesFilterLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      setSalesFilterLoading(true);
+      try {
+        const params = new URLSearchParams({ limit: "50" });
+        if (salesQueryParams.q) params.set("q", salesQueryParams.q);
+        if (salesQueryParams.fromIso) params.set("from", salesQueryParams.fromIso);
+        if (salesQueryParams.toIso) params.set("to", salesQueryParams.toIso);
+        const res = await fetch(`/api/orders?${params.toString()}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        setSalesFilteredItems((data.items || []) as Order[]);
+        setSalesFilteredCursor(data.nextCursor || null);
+      } catch (err) {
+        if ((err as { name?: string })?.name !== "AbortError") {
+          notifySaved("Could not filter sales register.");
+        }
+      } finally {
+        if (!controller.signal.aborted) setSalesFilterLoading(false);
+      }
+    }, 220);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [activeNav, currentUser, salesQueryParams]);
+
+  async function loadMoreFilteredSales() {
+    if (!salesFilteredCursor || loadingMore) return;
+    setLoadingMore("orders");
+    try {
+      const params = new URLSearchParams({
+        limit: "100",
+        cursor: salesFilteredCursor,
+      });
+      if (salesQueryParams.q) params.set("q", salesQueryParams.q);
+      if (salesQueryParams.fromIso) params.set("from", salesQueryParams.fromIso);
+      if (salesQueryParams.toIso) params.set("to", salesQueryParams.toIso);
+      const res = await fetch(`/api/orders?${params.toString()}`);
+      const data = await res.json();
+      if (!res.ok) {
+        notifySaved(data.error || "Could not load more filtered orders.");
+        return;
+      }
+      setSalesFilteredItems((prev) => {
+        const base = prev || [];
+        const seen = new Set(base.map((x) => x.id));
+        return [...base, ...((data.items || []) as Order[]).filter((x) => !seen.has(x.id))];
+      });
+      setSalesFilteredCursor(data.nextCursor || null);
+    } catch {
+      notifySaved("Network error while loading more filtered orders.");
+    } finally {
+      setLoadingMore(null);
+    }
+  }
+
+  const displayedSalesOrders = useMemo(() => {
+    const source = salesQueryParams.isActive ? (salesFilteredItems ?? []) : orders;
+    if (salesStatusFilter === "ALL") return source;
+    if (salesStatusFilter === "CONFIRMED") return source.filter((o) => !o.isVoided);
+    if (salesStatusFilter === "VOIDED") return source.filter((o) => Boolean(o.isVoided));
+    return source.filter(
+      (o) =>
+        !o.isVoided &&
+        (o.praSyncStatus === "PENDING_OFFLINE" || o.praSyncStatus === "FAILED")
+    );
+  }, [salesQueryParams.isActive, salesFilteredItems, orders, salesStatusFilter]);
+
   function renderLoadMore(kind: "orders" | "ledger" | "audit", loaded: number, total: number) {
     if (loaded >= total || loaded === 0) return null;
     return (
@@ -2550,22 +2693,28 @@ export function AlbarkaMaterial3ERP({
     }
   };
 
+  // Sidebar badges represent actionable items only (never lifetime historical row counts).
   const getNavBadgeCount = (key: ERPNavKey): number | undefined => {
     switch (key) {
       case "pos":
-        return cart.length;
-      case "sales":
-        return totalOrderCount;
+        return cart.length || undefined;
+      case "sales": {
+        if (resolveFiscalMode(praConfig) !== "CLOUD_API") return undefined;
+        const pendingPra = orders.filter(
+          (o) =>
+            !o.isVoided &&
+            (o.praSyncStatus === "PENDING_OFFLINE" || o.praSyncStatus === "FAILED")
+        ).length;
+        return pendingPra || undefined;
+      }
       case "purchasing":
         return openPurchaseOrders || undefined;
-      case "inventory":
-        return products.length;
-      case "invoices":
-        return erpInvoices.length;
-      case "accounting":
-        return totalLedgerCount;
-      case "hr":
-        return users.length + servers.length;
+      case "invoices": {
+        const openInvoices = erpInvoices.filter(
+          (inv) => inv.status !== "PAID" && inv.status !== "CANCELLED"
+        ).length;
+        return openInvoices || undefined;
+      }
       default:
         return undefined;
     }
@@ -4063,10 +4212,10 @@ export function AlbarkaMaterial3ERP({
           {/* SALES ORDERS & PRA FISCAL REGISTER                              */}
           {/* =============================================================== */}
           {activeNav === "sales" && (
-            <div className="space-y-6">
+            <div className="space-y-4">
               <PageHeader
                 title="Sales orders & PRA register"
-                subtitle="Official Punjab Revenue Authority e-IMS fiscalized receipts and KOT history"
+                subtitle={`${totalOrderCount.toLocaleString()} recorded sale${totalOrderCount === 1 ? "" : "s"} · Confirmed POS receipts, KOT history & PRA e-IMS`}
                 actions={
                   <>
                     <Button
@@ -4087,12 +4236,133 @@ export function AlbarkaMaterial3ERP({
                 }
               />
 
+              {/* Server-backed Search, Date Range & Status Filter Bar */}
+              <Card className="p-3.5! space-y-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="relative flex-1 min-w-[220px]">
+                    <Search className="w-4 h-4 text-md-on-surface-variant absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={salesSearch}
+                      onChange={(e) => setSalesSearch(e.target.value)}
+                      placeholder="Search invoice #, PRA #, or customer…"
+                      className="w-full h-9 pl-9 pr-8 rounded-xl bg-md-surface-container-low border border-md-outline-variant/70 text-xs text-md-on-surface placeholder:text-md-on-surface-variant/70 focus:outline-none focus:border-md-primary"
+                    />
+                    {salesSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setSalesSearch("")}
+                        aria-label="Clear search"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-full text-md-on-surface-variant hover:text-md-on-surface hover:bg-md-surface-container-high"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: "ALL", label: "All time" },
+                        { id: "TODAY", label: "Today" },
+                        { id: "7D", label: "7 days" },
+                        { id: "30D", label: "30 days" },
+                        { id: "CUSTOM", label: "Custom" },
+                      ] as const
+                    ).map((preset) => (
+                      <FilterChip
+                        key={preset.id}
+                        label={preset.label}
+                        selected={salesDateRange === preset.id}
+                        onClick={() => setSalesDateRange(preset.id)}
+                      />
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2.5 pt-2 border-t border-md-divider">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-medium text-md-on-surface-variant mr-1">
+                      Status:
+                    </span>
+                    {(
+                      [
+                        { id: "ALL", label: "All" },
+                        { id: "CONFIRMED", label: "Confirmed" },
+                        { id: "VOIDED", label: "Voided" },
+                        ...(resolveFiscalMode(praConfig) === "CLOUD_API"
+                          ? [{ id: "PRA_PENDING" as const, label: "PRA Pending" }]
+                          : []),
+                      ] as const
+                    ).map((st) => (
+                      <FilterChip
+                        key={st.id}
+                        label={st.label}
+                        selected={salesStatusFilter === st.id}
+                        onClick={() => setSalesStatusFilter(st.id)}
+                      />
+                    ))}
+                  </div>
+
+                  {salesDateRange === "CUSTOM" && (
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <label className="flex items-center gap-1.5 text-md-on-surface-variant">
+                        <span>From</span>
+                        <input
+                          type="date"
+                          value={salesFromDate}
+                          onChange={(e) => setSalesFromDate(e.target.value)}
+                          className="h-8 px-2.5 rounded-lg bg-md-surface-container-low border border-md-outline-variant/70 text-xs text-md-on-surface focus:outline-none focus:border-md-primary"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-md-on-surface-variant">
+                        <span>To</span>
+                        <input
+                          type="date"
+                          value={salesToDate}
+                          onChange={(e) => setSalesToDate(e.target.value)}
+                          className="h-8 px-2.5 rounded-lg bg-md-surface-container-low border border-md-outline-variant/70 text-xs text-md-on-surface focus:outline-none focus:border-md-primary"
+                        />
+                      </label>
+                    </div>
+                  )}
+
+                  {(salesQueryParams.isActive || salesStatusFilter !== "ALL") && (
+                    <Button
+                      variant="text"
+                      size="sm"
+                      onClick={() => {
+                        setSalesSearch("");
+                        setSalesDateRange("ALL");
+                        setSalesFromDate("");
+                        setSalesToDate("");
+                        setSalesStatusFilter("ALL");
+                      }}
+                    >
+                      Clear filters
+                    </Button>
+                  )}
+                </div>
+              </Card>
+
               <Card className="p-0! overflow-hidden">
-                {orders.length === 0 ? (
+                {salesFilterLoading && salesFilteredItems === null ? (
+                  <div className="p-8 text-center text-xs text-md-on-surface-variant">
+                    Searching sales register…
+                  </div>
+                ) : displayedSalesOrders.length === 0 ? (
                   <div className="p-6">
                     <EmptyState
-                      title="No sales orders yet"
-                      subtitle="Complete a sale in POS Terminal to see orders, tax breakdowns, and PRA receipts here."
+                      title={
+                        salesQueryParams.isActive || salesStatusFilter !== "ALL"
+                          ? "No matching sales found"
+                          : "No sales orders yet"
+                      }
+                      subtitle={
+                        salesQueryParams.isActive || salesStatusFilter !== "ALL"
+                          ? "Try adjusting your search term, date range, or status filter."
+                          : "Complete a sale in POS Terminal to see confirmed orders, tax breakdowns, and PRA receipts here."
+                      }
                     />
                   </div>
                 ) : (
@@ -4110,17 +4380,24 @@ export function AlbarkaMaterial3ERP({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-md-divider">
-                      {orders.map((ord) => (
+                      {displayedSalesOrders.map((ord) => (
                         <tr
                           key={ord.id}
                           className="hover:bg-md-surface-container-low transition"
                         >
-                          <td className="py-3.5 px-4 font-mono font-medium text-md-primary">
-                            <div className="flex items-center gap-1.5 flex-wrap">
+                          <td className="py-3.5 px-4">
+                            <div className="flex items-center gap-1.5 flex-wrap font-mono font-medium text-md-primary">
                               <span className={ord.isVoided ? "line-through opacity-60" : ""}>
                                 {ord.invoiceNumber}
                               </span>
-                              {ord.isVoided && <StatusChip label="VOIDED" variant="error" />}
+                              {ord.isVoided ? (
+                                <StatusChip label="VOIDED" variant="error" />
+                              ) : (
+                                <StatusChip label="CONFIRMED" variant="success" />
+                              )}
+                            </div>
+                            <div className="text-[11px] text-md-on-surface-variant mt-0.5 tabular-nums">
+                              {new Date(ord.createdAt).toLocaleString()}
                             </div>
                           </td>
                           <td className="py-3.5 px-4 font-mono text-xs text-md-on-surface-variant">
@@ -4184,7 +4461,27 @@ export function AlbarkaMaterial3ERP({
                   </table>
                 </div>
                 )}
-                {renderLoadMore("orders", orders.length, totalOrderCount)}
+                {salesQueryParams.isActive ? (
+                  salesFilteredCursor && (
+                    <div className="flex items-center justify-between gap-3 p-4 border-t border-md-divider text-xs text-md-on-surface-variant">
+                      <span>
+                        Showing {displayedSalesOrders.length.toLocaleString()} matching sale
+                        {displayedSalesOrders.length === 1 ? "" : "s"}
+                        {salesFilterLoading ? " · Updating…" : ""}
+                      </span>
+                      <Button
+                        variant="tonal"
+                        size="sm"
+                        disabled={loadingMore !== null}
+                        onClick={() => void loadMoreFilteredSales()}
+                      >
+                        {loadingMore === "orders" ? "Loading…" : "Load more"}
+                      </Button>
+                    </div>
+                  )
+                ) : (
+                  renderLoadMore("orders", orders.length, totalOrderCount)
+                )}
               </Card>
             </div>
           )}
